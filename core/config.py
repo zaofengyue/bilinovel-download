@@ -23,7 +23,7 @@ DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
 class AppConfig:
     # Target BiliNovel domain (supports linovelib.com / bilinovel.com / bilinovel.net / tw.linovelib.com)
     site_origin: str = "https://www.linovelib.com"
-    out_dir: str = str(BASE_DIR / "out")
+    out_dir: str = str(BASE_DIR / "download")
     cache_dir: str = str(BASE_DIR / "cache")
     user_data_dir: str = str(BASE_DIR / "browser_profile")
     # Interval between chapter page loads (seconds)

@@ -13,6 +13,7 @@ dist/
 *.spec
 
 # Runtime data & local caches
+/download/
 /out/
 /cache/
 /browser_profile/

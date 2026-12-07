@@ -368,10 +368,11 @@ def build_volume_epub(
         has_cover_page=has_cover_page,
     )
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    book_dir = out_dir / sanitize_filename(book["title"])
+    book_dir.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_filename(full_title) + ".epub"
-    final_path = out_dir / safe_name
-    tmp_path = out_dir / f".{safe_name}.tmp.{os.getpid()}.{time.time_ns()}"
+    final_path = book_dir / safe_name
+    tmp_path = book_dir / f".{safe_name}.tmp.{os.getpid()}.{time.time_ns()}"
 
     try:
         with zipfile.ZipFile(tmp_path, "w") as zf:
