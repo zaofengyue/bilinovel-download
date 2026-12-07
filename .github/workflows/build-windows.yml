@@ -42,9 +42,9 @@ jobs:
             --onefile `
             --name bilinovel-downloader `
             --paths novel_downloader `
-            --icon resource/logo.png `
+            --icon novel_downloader/static/logo.png `
             --add-data "novel_downloader/static;static" `
-            --add-data "backend/rubbish_secret_map.py;." `
+            --add-data "novel_downloader/core/rubbish_secret_map.py;core" `
             --collect-data playwright `
             --collect-binaries playwright `
             --collect-submodules uvicorn `

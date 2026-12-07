@@ -17,14 +17,26 @@ except ImportError:
 
 from .config import BASE_DIR, RESOURCE_DIR
 
-SITE_ORIGIN = "https://www.linovelib.com"
-IMG_CDN_HOST = "https://img3.readpai.com"
+DEFAULT_SITE_ORIGIN = "https://www.linovelib.com"
+IMG_CDN_FALLBACK_HOST = "https://img3.readpai.com"
 
 CHINESE_PUNCTUATION = (
     "，。！？、；：“”‘’（）《》〈〉【】『』〖〗…—～＋－＝×÷·「」〘〙〚〛.,!?;:'\"()- "
 )
 
 NOTICE_MARKER = "————————————以下为告示，读者请无视——————————————"
+
+# Known truncation / anti-scrape placeholder strings indicating incomplete chapter content
+TRUNCATION_MARKERS = (
+    "内容加载失败",
+    "內容加載失敗",
+    "请刷新或更换浏览器",
+    "請刷新或更換瀏覽器",
+)
+
+
+class TruncatedContentError(ValueError):
+    """Raised when a chapter page contains site truncation/load-failure placeholder text."""
 
 
 def _load_rubbish_secret_map() -> dict[str, str]:
@@ -58,21 +70,18 @@ class CleanedPage:
     warnings: list[str] = field(default_factory=list)
 
 
-def normalize_image_url(raw_src: str) -> str:
-    """Normalize BiliNovel image URLs to a clean absolute URL."""
+def normalize_image_url(raw_src: str, site_origin: str = DEFAULT_SITE_ORIGIN) -> str:
+    """Normalize BiliNovel image URLs while preserving the site's actual CDN host."""
     src = raw_src.strip()
-    if not src:
+    if not src or src.startswith("data:"):
         return ""
-    # Legacy readpai path normalization used by linovelib
-    m = re.search(r"\.[a-zA-Z]{2,4}/(.*?\.(?:jpg|jpeg|png|webp|gif|avif))", src, flags=re.IGNORECASE)
-    if m and ("readpai.com" in src or "linovelib.com" in src or src.startswith("//") or src.startswith("/")):
-        rel = m.group(1).lstrip("/")
-        return f"{IMG_CDN_HOST}/{rel}"
     if src.startswith("//"):
         return "https:" + src
+    if src.startswith(("http://", "https://")):
+        return src
     if src.startswith("/"):
-        return urljoin(SITE_ORIGIN, src)
-    return src
+        return urljoin(site_origin, src)
+    return urljoin(site_origin + "/", src)
 
 
 def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:
@@ -100,6 +109,7 @@ def clean_chapter_page_html(
     has_woff2: bool,
     register_image: Callable[[str], str],
     is_cover_first_image: bool = False,
+    site_origin: str = DEFAULT_SITE_ORIGIN,
 ) -> CleanedPage:
     """
     Clean the inner HTML of #TextContent (already stripped of position:absolute decoy nodes in browser JS).
@@ -142,7 +152,7 @@ def clean_chapter_page_html(
     # Process images
     for img in container.find_all("img"):
         raw_src = img.get("data-src") or img.get("src") or ""
-        img_url = normalize_image_url(str(raw_src))
+        img_url = normalize_image_url(str(raw_src), site_origin=site_origin)
         if not img_url:
             img.decompose()
             continue
@@ -184,8 +194,12 @@ def clean_chapter_page_html(
 
     inner_html = inner_html.strip()
 
-    # Sanity check: ensure page is not completely empty (unless it has images)
+    # Sanity check: reject truncated/load-failure disguised content immediately
     plain_text = BeautifulSoup(inner_html, HTML_PARSER).get_text(strip=True)
+    for marker in TRUNCATION_MARKERS:
+        if marker in plain_text:
+            raise TruncatedContentError(f"检测到正文被截断或伪装加载失败（包含 '{marker}'），拒绝保存")
+
     if not plain_text and not image_urls:
         warnings.append("该页清洗后正文与图片均为空，请检查原网页是否加载异常")
 

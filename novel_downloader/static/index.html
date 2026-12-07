@@ -177,6 +177,16 @@
     <div class="card">
       <div class="form-grid">
         <div class="field">
+          <label>哔哩轻小说域名（支持自定义备用域名）</label>
+          <input id="cfgOrigin" type="text" list="originPresets" placeholder="https://www.linovelib.com" />
+          <datalist id="originPresets">
+            <option value="https://www.linovelib.com"></option>
+            <option value="https://www.bilinovel.com"></option>
+            <option value="https://www.bilinovel.net"></option>
+            <option value="https://tw.linovelib.com"></option>
+          </datalist>
+        </div>
+        <div class="field">
           <label>EPUB 输出目录</label>
           <input id="cfgOutDir" type="text" />
         </div>
@@ -377,6 +387,7 @@
   async function loadConfig() {
     const resp = await fetch('/api/config');
     const c = await resp.json();
+    document.getElementById('cfgOrigin').value = c.site_origin || 'https://www.linovelib.com';
     document.getElementById('cfgOutDir').value = c.out_dir;
     document.getElementById('cfgChannel').value = c.browser_channel;
     document.getElementById('cfgMinInt').value = c.min_interval_sec;
@@ -387,6 +398,7 @@
 
   async function saveConfig() {
     const body = {
+      site_origin: document.getElementById('cfgOrigin').value.trim(),
       out_dir: document.getElementById('cfgOutDir').value.trim(),
       browser_channel: document.getElementById('cfgChannel').value,
       min_interval_sec: parseFloat(document.getElementById('cfgMinInt').value),

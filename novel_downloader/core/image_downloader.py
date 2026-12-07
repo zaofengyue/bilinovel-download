@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import random
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -14,9 +15,10 @@ try:
 except ImportError:
     pass
 
-from .browser import BrowserSession, SITE_ORIGIN
+from .browser import BrowserSession
 from .config import AppConfig
 from .storage import ImageRecord, StateStore, atomic_write_bytes
+from .text_cleaner import IMG_CDN_FALLBACK_HOST
 
 # EPUB-safe raster formats; anything else (e.g. AVIF/WEBP/BMP) is converted to high-quality JPEG
 EPUB_NATIVE_FORMATS: dict[str, tuple[str, str]] = {
@@ -112,7 +114,7 @@ class ImageDownloader:
         cookie_str, ua = await self.browser.get_cookies_header()
         headers = {
             "User-Agent": ua,
-            "Referer": SITE_ORIGIN + "/",
+            "Referer": self.config.normalized_origin() + "/",
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         }
         if cookie_str:
@@ -158,16 +160,25 @@ class ImageDownloader:
         return done_count, failed_count
 
     async def _fetch_with_retries(self, client: httpx.AsyncClient, url: str) -> bytes:
+        candidate_urls = [url]
+        # If CDN host is an older readpai subdomain (img1/img2), also add img3.readpai.com fallback
+        m = re.match(r"^https?://img\d*\.readpai\.com(/.*)$", url, flags=re.IGNORECASE)
+        if m:
+            alt = f"{IMG_CDN_FALLBACK_HOST}{m.group(1)}"
+            if alt != url:
+                candidate_urls.append(alt)
+
         last_err: Exception | None = None
-        for attempt in range(1, self.config.max_retries + 1):
-            try:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                return resp.content
-            except Exception as e:
-                last_err = e
-                backoff = min(10.0, (1.5 ** (attempt - 1)) + random.uniform(0.2, 0.8))
-                await asyncio.sleep(backoff)
+        for target_url in candidate_urls:
+            for attempt in range(1, self.config.max_retries + 1):
+                try:
+                    resp = await client.get(target_url)
+                    resp.raise_for_status()
+                    return resp.content
+                except Exception as e:
+                    last_err = e
+                    backoff = min(10.0, (1.5 ** (attempt - 1)) + random.uniform(0.2, 0.8))
+                    await asyncio.sleep(backoff)
 
         # Fallback: try fetching inside browser context (useful if CDN enforces strict TLS/cookie checks)
         try:

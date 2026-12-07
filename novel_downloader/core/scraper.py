@@ -9,7 +9,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from .browser import BrowserSession, SITE_ORIGIN
+from .browser import BrowserSession
 from .config import AppConfig
 from .epub_builder import EpubBuildResult, build_volume_epub
 from .image_downloader import ImageDownloader
@@ -79,6 +79,7 @@ class BiliNovelScraper:
         on_pause_for_human: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
+        self.origin = config.normalized_origin()
         self.store = store
         self._on_log = on_log
         self._on_progress = on_progress
@@ -110,8 +111,8 @@ class BiliNovelScraper:
         if not book_id.isdigit():
             raise ValueError(f"书号必须为纯数字，收到: {book_id!r}")
 
-        main_url = f"{SITE_ORIGIN}/novel/{book_id}.html"
-        cata_url = f"{SITE_ORIGIN}/novel/{book_id}/catalog"
+        main_url = f"{self.origin}/novel/{book_id}.html"
+        cata_url = f"{self.origin}/novel/{book_id}/catalog"
 
         self._log("info", f"正在获取书籍元数据: {main_url}")
         main_html = await self.browser.fetch_html(main_url)
@@ -178,7 +179,7 @@ class BiliNovelScraper:
             img = cover_div.find("img")
             if img:
                 raw_src = img.get("data-src") or img.get("src") or ""
-                normalized = normalize_image_url(str(raw_src))
+                normalized = normalize_image_url(str(raw_src), site_origin=self.origin)
                 if normalized and not _is_broken_url(normalized):
                     cover_url = normalized
 
@@ -208,7 +209,7 @@ class BiliNovelScraper:
                     continue
                 chap_title = li.get_text(strip=True)
                 href = str(a.get("href") or "").strip()
-                chap_url = href if href.startswith("javascript") else urljoin(SITE_ORIGIN, href)
+                chap_url = href if href.startswith("javascript") else urljoin(self.origin, href)
                 chapters.append((chap_title, chap_url))
 
             volumes.append(
@@ -422,7 +423,7 @@ class BiliNovelScraper:
                     return False
             snap = await self.browser.fetch_chapter_page(chap_urls[i + 1])
             if snap.prev_href and not _is_broken_url(snap.prev_href):
-                fixed = urljoin(SITE_ORIGIN, snap.prev_href)
+                fixed = urljoin(self.origin, snap.prev_href)
                 chap_urls[i] = fixed
                 self.store.ensure_chapter(book_id, volume_index, i, chap_titles[i], fixed)
                 self._log("info", f"反向修复章节链接成功: {chap_titles[i]} -> {fixed}")
@@ -469,19 +470,20 @@ class BiliNovelScraper:
                 has_woff2=snap.has_woff2,
                 register_image=_reg_img,
                 is_cover_first_image=is_color_chap,
+                site_origin=self.origin,
             )
             pages_html.append(cleaned.paragraphs_html)
             for w in cleaned.warnings:
                 warnings.append(f"{title} 第{page_no}页: {w}")
 
             # Check if next paginated page (e.g. xxx_2.html) exists in page links
-            expected_next_path = re.sub(r"\.html$", f"_{page_no + 1}.html", start_url.replace(SITE_ORIGIN, ""))
+            expected_next_path = re.sub(r"\.html$", f"_{page_no + 1}.html", start_url.replace(self.origin, ""))
             if any(expected_next_path in link for link in snap.page_links):
                 page_no += 1
-                current_url = urljoin(SITE_ORIGIN, expected_next_path)
+                current_url = urljoin(self.origin, expected_next_path)
             else:
                 if need_next_chap_url and snap.next_href and not _is_broken_url(snap.next_href):
-                    next_chap_url = urljoin(SITE_ORIGIN, snap.next_href)
+                    next_chap_url = urljoin(self.origin, snap.next_href)
                 break
 
         combined = "\n".join(p for p in pages_html if p)

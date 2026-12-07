@@ -191,6 +191,7 @@ class RepackRequest(BaseModel):
 
 
 class ConfigUpdate(BaseModel):
+    site_origin: str | None = None
     out_dir: str | None = None
     min_interval_sec: float | None = None
     max_interval_sec: float | None = None

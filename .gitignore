@@ -19,6 +19,16 @@ novel_downloader/cache/
 novel_downloader/browser_profile/
 novel_downloader/config.json
 
+# Legacy original project files (kept locally only, not pushed to GitHub)
+/backend/
+/frontend/
+/resource/
+/bilimanga.py
+/bilinovel.py
+/main.py
+/README.md
+/requirements.txt
+
 # IDE / OS
 .vscode/
 .idea/

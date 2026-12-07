@@ -5,10 +5,9 @@ import base64
 import random
 from dataclasses import dataclass
 from typing import Awaitable, Callable
+from urllib.parse import urlparse
 
 from .config import AppConfig
-
-SITE_ORIGIN = "https://www.linovelib.com"
 
 # Ad / analytics / heavy non-essential hosts to block for faster, cleaner page loads
 BLOCKED_URL_PATTERNS = (
@@ -19,14 +18,20 @@ BLOCKED_URL_PATTERNS = (
     "hm.baidu.com",
     "cnzz.com",
     "umeng.com",
+    "pagead2.",
 )
 
-# Titles or body signatures indicating a rate-limit or human verification page
+# Generic titles/snippets indicating a Cloudflare challenge, rate-limit, or access-restricted page
 VERIFICATION_MARKERS = (
-    "Access denied | www.linovelib.com",
+    "Access denied",
     "Just a moment...",
-    "Attention Required! | Cloudflare",
+    "Attention Required!",
+    "Cloudflare",
     "Checking if the site connection is secure",
+    "Error 1015",
+    "Error 521",
+    "429 Too Many Requests",
+    "请完成安全验证",
 )
 
 # Single-shot JS executed inside the browser to strip position:absolute decoy <p> tags
@@ -162,9 +167,10 @@ class BrowserSession:
             else:
                 raise
 
-        # Set night=1 cookie to match site reading mode
+        # Set night=1 cookie for the configured site domain to match site reading mode
+        host = urlparse(self.config.normalized_origin()).hostname or "www.linovelib.com"
         await self._context.add_cookies(
-            [{"name": "night", "value": "1", "domain": "www.linovelib.com", "path": "/"}]
+            [{"name": "night", "value": "1", "domain": host, "path": "/"}]
         )
 
         self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
@@ -203,7 +209,9 @@ class BrowserSession:
         if hi > 0:
             await asyncio.sleep(random.uniform(lo, hi))
 
-    async def _is_blocked_or_challenge(self, html: str, title: str) -> bool:
+    async def _is_blocked_or_challenge(self, html: str, title: str, status: int | None = None) -> bool:
+        if status in (403, 429, 503, 520, 521, 522, 525):
+            return True
         combined = f"{title}\n{html[:4000]}"
         return any(marker in combined for marker in VERIFICATION_MARKERS)
 
@@ -225,7 +233,8 @@ class BrowserSession:
             last_err: Exception | None = None
             for attempt in range(1, self.config.max_retries + 1):
                 try:
-                    await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    resp = await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    status = resp.status if resp is not None else None
                     if wait_selector:
                         try:
                             await self._page.wait_for_selector(wait_selector, timeout=8000)
@@ -233,7 +242,7 @@ class BrowserSession:
                             pass
                     title = await self._page.title()
                     html = await self._page.content()
-                    if await self._is_blocked_or_challenge(html, title):
+                    if await self._is_blocked_or_challenge(html, title, status=status):
                         await self._handle_human_check(url)
                         continue
                     await self._sleep_interval()
@@ -255,7 +264,8 @@ class BrowserSession:
             last_err: Exception | None = None
             for attempt in range(1, self.config.max_retries + 1):
                 try:
-                    await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    resp = await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    status = resp.status if resp is not None else None
                     # Wait for #TextContent to render (handles dynamic styles/scripts cleanly without blind sleep)
                     try:
                         await self._page.wait_for_selector("#TextContent", timeout=10000)
@@ -268,10 +278,10 @@ class BrowserSession:
                     if not data.get("found"):
                         title = str(data.get("title") or "")
                         full_html = str(data.get("fullHtml") or "")
-                        if await self._is_blocked_or_challenge(full_html, title):
+                        if await self._is_blocked_or_challenge(full_html, title, status=status):
                             await self._handle_human_check(url)
                             continue
-                        raise ValueError(f"未在页面中找到正文容器 #TextContent (title={title!r})")
+                        raise ValueError(f"未在页面中找到正文容器 #TextContent (title={title!r}, status={status})")
 
                     await self._sleep_interval()
                     return ChapterPageSnapshot(

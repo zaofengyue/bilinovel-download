@@ -21,6 +21,8 @@ DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
 
 @dataclass
 class AppConfig:
+    # Target BiliNovel domain (supports linovelib.com / bilinovel.com / bilinovel.net / tw.linovelib.com)
+    site_origin: str = "https://www.linovelib.com"
     out_dir: str = str(BASE_DIR / "out")
     cache_dir: str = str(BASE_DIR / "cache")
     user_data_dir: str = str(BASE_DIR / "browser_profile")
@@ -40,6 +42,12 @@ class AppConfig:
     # Web server host/port
     web_host: str = "127.0.0.1"
     web_port: int = 8765
+
+    def normalized_origin(self) -> str:
+        origin = (self.site_origin or "https://www.linovelib.com").strip().rstrip("/")
+        if not origin.startswith(("http://", "https://")):
+            origin = "https://" + origin
+        return origin
 
     def ensure_dirs(self) -> None:
         Path(self.out_dir).mkdir(parents=True, exist_ok=True)

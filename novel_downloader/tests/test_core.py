@@ -13,7 +13,12 @@ if str(ROOT) not in sys.path:
 from core.config import parse_volume_spec, sanitize_filename
 from core.epub_builder import build_volume_epub, verify_epub
 from core.storage import StateStore, atomic_write_bytes, atomic_write_text
-from core.text_cleaner import RUBBISH_SECRET_MAP, clean_chapter_page_html, restore_woff2_paragraph
+from core.text_cleaner import (
+    RUBBISH_SECRET_MAP,
+    TruncatedContentError,
+    clean_chapter_page_html,
+    restore_woff2_paragraph,
+)
 
 
 class TestConfigHelpers(unittest.TestCase):
@@ -68,6 +73,11 @@ class TestTextCleaner(unittest.TestCase):
         self.assertNotIn("data-x", cleaned.paragraphs_html)
         self.assertIn("{{IMG:000}}", cleaned.paragraphs_html)
         self.assertEqual(registered, ["https://img3.readpai.com/1/2/pic.jpg"])
+
+    def test_reject_truncated_content(self) -> None:
+        raw_truncated = '<div id="TextContent"><p>前几百字...</p><p>（內容加載失敗！請刷新或更換瀏覽器）</p></div>'
+        with self.assertRaises(TruncatedContentError):
+            clean_chapter_page_html(raw_truncated, has_woff2=False, register_image=lambda u: "000")
 
 
 class TestStorageAndEpubBuilder(unittest.TestCase):
