@@ -9,6 +9,13 @@ from typing import Any
 from .storage import atomic_write_bytes, atomic_write_text
 
 
+def _validate_book_id(book_id: str) -> str:
+    bid = str(book_id or "").strip()
+    if not bid.isdigit():
+        raise ValueError(f"无效的书号: {book_id!r}")
+    return bid
+
+
 class BookshelfStore:
     """
     Independent persistent bookshelf & update tracker stored in `data/bookshelf.json` + `data/covers/`.
@@ -39,7 +46,8 @@ class BookshelfStore:
         atomic_write_text(self.file_path, json.dumps(data, ensure_ascii=False, indent=2))
 
     def cover_path(self, book_id: str) -> Path:
-        return self.covers_dir / f"{book_id}.jpg"
+        bid = _validate_book_id(book_id)
+        return self.covers_dir / f"{bid}.jpg"
 
     def save_cover(self, book_id: str, img_bytes: bytes) -> Path:
         p = self.cover_path(book_id)
@@ -56,7 +64,7 @@ class BookshelfStore:
         cover_url: str | None = None,
         initial_downloaded: list[int] | None = None,
     ) -> dict[str, Any]:
-        book_id = str(book_id).strip()
+        book_id = _validate_book_id(book_id)
         with self._lock:
             data = self._load_raw()
             existing = data.get(book_id, {})
@@ -81,7 +89,7 @@ class BookshelfStore:
 
     def mark_volume_downloaded(self, book_id: str, volume_index: int) -> None:
         """Record a completed volume on the bookshelf if the book is tracked."""
-        book_id = str(book_id).strip()
+        book_id = _validate_book_id(book_id)
         with self._lock:
             data = self._load_raw()
             if book_id not in data:
@@ -95,7 +103,7 @@ class BookshelfStore:
             self._save_raw(data)
 
     def remove_book(self, book_id: str) -> bool:
-        book_id = str(book_id).strip()
+        book_id = _validate_book_id(book_id)
         with self._lock:
             data = self._load_raw()
             if book_id not in data:
@@ -119,7 +127,7 @@ class BookshelfStore:
             return items
 
     def get_book(self, book_id: str) -> dict[str, Any] | None:
-        book_id = str(book_id).strip()
+        book_id = _validate_book_id(book_id)
         with self._lock:
             data = self._load_raw()
             if book_id not in data:

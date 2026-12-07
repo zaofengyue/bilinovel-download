@@ -220,6 +220,7 @@ class TaskManager:
     async def _fetch_cover_thumbnail(self, scraper: BiliNovelScraper, book_id: str, cover_url: str | None) -> None:
         if not cover_url or self.bookshelf.cover_path(book_id).exists():
             return
+        raw: bytes | None = None
         try:
             import httpx
 
@@ -231,10 +232,17 @@ class TaskManager:
                 resp = await client.get(cover_url)
                 resp.raise_for_status()
                 raw = resp.content
-            final_bytes, _, _, _, _ = validate_and_normalize_image(raw)
-            self.bookshelf.save_cover(book_id, final_bytes)
         except Exception:
-            pass
+            try:
+                raw = await scraper.browser.fetch_binary_via_browser(cover_url)
+            except Exception:
+                raw = None
+        if raw:
+            try:
+                final_bytes, _, _, _, _ = validate_and_normalize_image(raw)
+                self.bookshelf.save_cover(book_id, final_bytes)
+            except Exception:
+                pass
 
     async def add_to_bookshelf(self, book_id: str) -> dict[str, Any]:
         if self.running:

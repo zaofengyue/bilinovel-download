@@ -38,12 +38,12 @@ def _convert_text(text: str, converter) -> str:
 
 
 def _convert_html_text_nodes(fragment_html: str, converter) -> str:
-    """Convert only text nodes inside HTML so tags and image href attributes are never modified."""
+    """Convert only pure text nodes inside HTML (never comments/CDATA/attributes)."""
     if converter is None or not fragment_html:
         return fragment_html
     soup = BeautifulSoup(fragment_html, HTML_PARSER)
     for node in list(soup.descendants):
-        if isinstance(node, NavigableString) and node.strip():
+        if type(node) is NavigableString and node.strip():
             node.replace_with(converter.convert(str(node)))
     if soup.body:
         return soup.body.decode_contents()
@@ -369,10 +369,12 @@ def build_volume_epub(
 
     # Color / illustration page
     if color_chapter_html:
+        color_label = _convert_text("彩页", converter)
+        conv_color_html = _convert_html_text_nodes(color_chapter_html, converter)
         manifest_items.append(("color.xhtml", "Text/color.xhtml", "application/xhtml+xml"))
         spine_ids.append("color.xhtml")
-        nav_items.append(("彩页", "Text/color.xhtml"))
-        text_files.append(("Text/color.xhtml", _wrap_xhtml("彩页", color_chapter_html)))
+        nav_items.append((color_label, "Text/color.xhtml"))
+        text_files.append(("Text/color.xhtml", _wrap_xhtml(color_label, conv_color_html)))
 
     # Body chapters
     for idx, (ch_title, ch_body) in enumerate(body_chapters):

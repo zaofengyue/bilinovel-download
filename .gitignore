@@ -13,11 +13,15 @@ dist/
 *.spec
 
 # Runtime data & local caches
+/data/
 /download/
 /out/
 /cache/
 /browser_profile/
+/covers/
 /config.json
+/bookshelf.json
+/app.log
 bili-config.db
 
 # Local-only files (not pushed to GitHub)

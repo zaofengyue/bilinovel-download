@@ -19,7 +19,8 @@ from rich.table import Table
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core.config import AppConfig, parse_volume_spec
+from core.bookshelf import BookshelfStore
+from core.config import AppConfig, BASE_DIR, parse_volume_spec
 from core.epub_builder import build_volume_epub
 from core.scraper import BiliNovelScraper
 from core.storage import StateStore
@@ -80,6 +81,7 @@ async def cmd_download(book_id: str, volume_spec: str, config: AppConfig) -> int
                 for w in report.warnings[:10]:
                     console.print(f"  - {w}")
             if report.is_complete and report.epub_result:
+                BookshelfStore(BASE_DIR).mark_volume_downloaded(book_id, vol_idx)
                 console.print(f"[bold green]已生成并通过自检:[/bold green] {report.epub_result.epub_path}")
             else:
                 all_ok = False
