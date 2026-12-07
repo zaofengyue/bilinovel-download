@@ -25,8 +25,9 @@ BLOCKED_URL_PATTERNS = (
 VERIFICATION_MARKERS = (
     "Access denied",
     "Just a moment...",
-    "Attention Required!",
-    "Cloudflare",
+    "Attention Required! | Cloudflare",
+    "Cloudflare Ray ID",
+    "challenge-platform",
     "Checking if the site connection is secure",
     "Error 1015",
     "Error 521",

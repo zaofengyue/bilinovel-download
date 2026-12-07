@@ -239,6 +239,7 @@
 <script>
   let currentVols = [];
   let isPaused = false;
+  let isQuerying = false;
   const PRESET_ORIGINS = [
     'https://www.linovelib.com',
     'https://www.bilinovel.com',
@@ -260,6 +261,7 @@
     const bookId = document.getElementById('bookId').value.trim();
     if (!bookId) return alert('请先输入书号');
     const btn = document.getElementById('btnQuery');
+    isQuerying = true;
     btn.disabled = true;
     btn.textContent = '查询中...';
     try {
@@ -282,6 +284,7 @@
     } catch (e) {
       alert(e.message);
     } finally {
+      isQuerying = false;
       btn.disabled = false;
       btn.textContent = '查询目录';
     }
@@ -336,7 +339,7 @@
       const st = await resp.json();
 
       document.getElementById('btnStart').disabled = st.running;
-      document.getElementById('btnQuery').disabled = st.running;
+      document.getElementById('btnQuery').disabled = st.running || isQuerying;
       document.getElementById('btnCancel').disabled = !st.running;
 
       isPaused = !!st.paused;
@@ -503,6 +506,7 @@
       body: JSON.stringify(body)
     });
     if (resp.ok) {
+      await loadConfig();
       document.getElementById('cfgSavedMsg').textContent = '已保存';
       setTimeout(() => document.getElementById('cfgSavedMsg').textContent = '', 2000);
     }
