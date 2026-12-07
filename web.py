@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import sys
 import time
 from collections import deque
@@ -308,6 +309,52 @@ async def api_task_state() -> dict[str, Any]:
 @app.get("/api/cache")
 async def api_cache() -> list[dict[str, Any]]:
     return manager.store.list_cached_volumes()
+
+
+@app.delete("/api/cache/{book_id}/{volume_index}")
+async def api_delete_cache(book_id: str, volume_index: int) -> dict[str, Any]:
+    if manager.running:
+        raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请暂停/取消或等待完成后再删除缓存")
+    deleted = manager.store.delete_volume_cache(book_id.strip(), volume_index)
+    return {"ok": deleted}
+
+
+def _pick_folder_windows(initial_dir: str) -> str | None:
+    """Open a topmost native Windows folder picker without flashing any console window."""
+    safe_init = (initial_dir or "").replace("'", "''")
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$owner = New-Object System.Windows.Forms.Form; "
+        "$owner.TopMost = $true; "
+        "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$dlg.Description = '选择 EPUB 下载目录'; "
+        "$dlg.UseDescriptionForTitle = $true; "
+        "$dlg.ShowNewFolderButton = $true; "
+        f"if (Test-Path '{safe_init}') {{ $dlg.SelectedPath = '{safe_init}' }}; "
+        "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }; "
+        "$owner.Dispose()"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+        timeout=180,
+    )
+    chosen = (proc.stdout or "").strip()
+    return chosen or None
+
+
+@app.post("/api/browse-dir")
+async def api_browse_dir() -> dict[str, Any]:
+    if sys.platform != "win32":
+        raise HTTPException(status_code=400, detail="当前系统不支持原生目录选择对话框，请手动输入路径")
+    chosen = await asyncio.to_thread(_pick_folder_windows, manager.config.out_dir)
+    return {"ok": bool(chosen), "path": chosen}
 
 
 @app.post("/api/repack")

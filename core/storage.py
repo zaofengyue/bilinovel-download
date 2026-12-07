@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -426,3 +427,25 @@ class StateStore:
                 )
                 for r in rows
             ]
+
+    def delete_volume_cache(self, book_id: str, volume_index: int) -> bool:
+        """Delete only the cached chapters/images and DB records for a volume (never touches generated EPUBs)."""
+        vol_dir = self.cache_dir / f"book_{book_id}" / f"vol_{volume_index:03d}"
+        if vol_dir.exists():
+            shutil.rmtree(vol_dir, ignore_errors=True)
+        book_dir = self.cache_dir / f"book_{book_id}"
+        if book_dir.exists():
+            try:
+                if not any(book_dir.iterdir()):
+                    book_dir.rmdir()
+            except OSError:
+                pass
+
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chapters WHERE book_id=? AND volume_index=?", (book_id, volume_index))
+            conn.execute("DELETE FROM images WHERE book_id=? AND volume_index=?", (book_id, volume_index))
+            cur = conn.execute("DELETE FROM volumes WHERE book_id=? AND volume_index=?", (book_id, volume_index))
+            remaining = conn.execute("SELECT COUNT(*) AS cnt FROM volumes WHERE book_id=?", (book_id,)).fetchone()
+            if remaining and int(remaining["cnt"]) == 0:
+                conn.execute("DELETE FROM books WHERE book_id=?", (book_id,))
+            return cur.rowcount > 0

@@ -191,7 +191,10 @@
         </div>
         <div class="field">
           <label>EPUB 下载目录（按书名自动建子文件夹）</label>
-          <input id="cfgOutDir" type="text" />
+          <div class="row" style="flex-wrap: nowrap;">
+            <input id="cfgOutDir" type="text" style="flex: 1;" />
+            <button type="button" class="secondary" id="btnBrowseDir" onclick="browseDir()" style="white-space: nowrap;">浏览...</button>
+          </div>
         </div>
         <div class="field">
           <label>浏览器内核</label>
@@ -400,6 +403,7 @@
         <td class="row">
           <button class="secondary" onclick="startDownload('${r.book_id}', '${r.volume_index}')">续传/重试</button>
           <button class="secondary" onclick="repack('${r.book_id}', ${r.volume_index})">重打包</button>
+          <button class="danger" data-label="${escapeHtml((r.book_title || r.book_id) + ' - ' + r.volume_name)}" onclick="deleteCache('${r.book_id}', ${r.volume_index}, this.dataset.label)">删除</button>
         </td>
       </tr>`;
     }).join('');
@@ -415,6 +419,31 @@
     if (!resp.ok) return alert(data.detail || '打包失败');
     alert(`打包成功并通过自检！\n路径: ${data.epub_path}`);
     loadCache();
+  }
+
+  async function deleteCache(bookId, volumeIndex, label) {
+    if (!confirm(`确认删除《${label}》的本地缓存吗？\n（仅清理缓存，不会删除已生成的 EPUB 电子书）`)) return;
+    const resp = await fetch(`/api/cache/${encodeURIComponent(bookId)}/${volumeIndex}`, { method: 'DELETE' });
+    const data = await resp.json();
+    if (!resp.ok) return alert(data.detail || '删除失败');
+    loadCache();
+  }
+
+  async function browseDir() {
+    const btn = document.getElementById('btnBrowseDir');
+    btn.disabled = true;
+    btn.textContent = '选择中...';
+    try {
+      const resp = await fetch('/api/browse-dir', { method: 'POST' });
+      const data = await resp.json();
+      if (!resp.ok) return alert(data.detail || '无法打开目录选择器');
+      if (data.ok && data.path) {
+        document.getElementById('cfgOutDir').value = data.path;
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '浏览...';
+    }
   }
 
   function onOriginSelectChange() {
