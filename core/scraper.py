@@ -229,6 +229,7 @@ class BiliNovelScraper:
         catalog: BookCatalog | None = None,
         color_chapter_title: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        pause_event: asyncio.Event | None = None,
     ) -> VolumeDownloadReport:
         """
         Download a single volume with full resumability, link repair, strict verification, and EPUB build.
@@ -280,6 +281,8 @@ class BiliNovelScraper:
         self._log("info", f"开始抓取《{catalog.title} - {vol.volume_name}》，共 {total_chaps} 章")
 
         for idx, rec in enumerate(records):
+            if pause_event is not None:
+                await pause_event.wait()
             if cancel_event and cancel_event.is_set():
                 self._log("warning", "任务已取消")
                 break
@@ -326,6 +329,8 @@ class BiliNovelScraper:
                     start_url=current_url,
                     is_color_chap=is_color_chap,
                     need_next_chap_url=need_next_chap_url,
+                    cancel_event=cancel_event,
+                    pause_event=pause_event,
                 )
 
                 dest_path = chapters_dir / f"{idx:03d}.html"
@@ -363,6 +368,7 @@ class BiliNovelScraper:
                 volume_index=volume_index,
                 on_progress=_img_prog,
                 cancel_event=cancel_event,
+                pause_event=pause_event,
             )
 
         # Build completion report
@@ -446,6 +452,8 @@ class BiliNovelScraper:
         start_url: str,
         is_color_chap: bool,
         need_next_chap_url: bool,
+        cancel_event: asyncio.Event | None = None,
+        pause_event: asyncio.Event | None = None,
     ) -> tuple[str, int, list[str], str | None]:
         """Scrape all paginated sub-pages of one chapter."""
         pages_html: list[str] = []
@@ -463,6 +471,10 @@ class BiliNovelScraper:
             return self.store.register_image(book_id, volume_index, url)
 
         while True:
+            if pause_event is not None:
+                await pause_event.wait()
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
             self._log("info", f"  抓取 {title} - 第 {page_no} 页")
             snap = await self.browser.fetch_chapter_page(current_url)
             cleaned = clean_chapter_page_html(

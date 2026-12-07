@@ -1,17 +1,33 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 
+def _default_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "BiliNovelDownloader"
+        return Path.home() / ".bilinovel_downloader"
+    return Path(__file__).resolve().parent.parent
+
+
+def _default_download_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path.home() / "Downloads" / "BiliNovel"
+    return Path(__file__).resolve().parent.parent / "download"
+
+
 if getattr(sys, "frozen", False):
-    # Writable directory alongside the packaged .exe
-    BASE_DIR = Path(sys.executable).resolve().parent
+    # Writable per-user app data directory (never clutters Desktop where .exe is placed)
+    BASE_DIR = _default_data_dir()
     # Read-only bundled resource directory inside PyInstaller _MEIPASS
-    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
 else:
     BASE_DIR = Path(__file__).resolve().parent.parent
     RESOURCE_DIR = BASE_DIR
@@ -23,7 +39,7 @@ DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
 class AppConfig:
     # Target BiliNovel domain (supports linovelib.com / bilinovel.com / bilinovel.net / tw.linovelib.com)
     site_origin: str = "https://www.linovelib.com"
-    out_dir: str = str(BASE_DIR / "download")
+    out_dir: str = str(_default_download_dir())
     cache_dir: str = str(BASE_DIR / "cache")
     user_data_dir: str = str(BASE_DIR / "browser_profile")
     # Interval between chapter page loads (seconds)

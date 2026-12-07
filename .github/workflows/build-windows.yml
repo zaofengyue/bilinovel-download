@@ -43,6 +43,7 @@ jobs:
             --noconfirm `
             --clean `
             --onefile `
+            --noconsole `
             --name bilinovel-downloader `
             --paths . `
             --icon static/logo.png `
@@ -51,15 +52,19 @@ jobs:
             --collect-data playwright `
             --collect-binaries playwright `
             --collect-submodules uvicorn `
+            --hidden-import pystray._win32 `
             --hidden-import pillow_avif `
             --hidden-import lxml.etree `
             --hidden-import lxml._elementpath `
             launcher.py
 
-      - name: Smoke test built EXE CLI help
+      - name: Smoke test built EXE
         shell: pwsh
         run: |
-          .\dist\bilinovel-downloader.exe --help
+          $p = Start-Process -FilePath ".\dist\bilinovel-downloader.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "Smoke test failed with exit code $($p.ExitCode)"
+          }
 
       - name: Publish rolling Latest Release (manual run with latest)
         if: github.event_name == 'workflow_dispatch' && (inputs.release_tag == '' || inputs.release_tag == 'latest')

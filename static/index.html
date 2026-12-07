@@ -125,7 +125,9 @@
         <button class="secondary" id="btnQuery" onclick="queryCatalog()">查询目录</button>
         <input id="volSpec" type="text" placeholder="卷号，如 1 或 1-3 或 1,3,5" style="flex: 1; min-width: 180px;" />
         <button class="primary" id="btnStart" onclick="startDownload()">开始下载</button>
+        <button class="secondary" id="btnPause" onclick="togglePause()" disabled>暂停</button>
         <button class="danger" id="btnCancel" onclick="cancelTask()" disabled>取消</button>
+        <button class="secondary" onclick="openDownloadDir()" title="在资源管理器中打开下载目录">打开下载目录</button>
       </div>
 
       <div id="catalogBox" class="hidden" style="margin-top: 16px;">
@@ -177,17 +179,18 @@
     <div class="card">
       <div class="form-grid">
         <div class="field">
-          <label>哔哩轻小说域名（支持自定义备用域名）</label>
-          <input id="cfgOrigin" type="text" list="originPresets" placeholder="https://www.linovelib.com" />
-          <datalist id="originPresets">
-            <option value="https://www.linovelib.com"></option>
-            <option value="https://www.bilinovel.com"></option>
-            <option value="https://www.bilinovel.net"></option>
-            <option value="https://tw.linovelib.com"></option>
-          </datalist>
+          <label>哔哩轻小说域名</label>
+          <select id="cfgOriginSelect" onchange="onOriginSelectChange()">
+            <option value="https://www.linovelib.com">主站 (www.linovelib.com)</option>
+            <option value="https://www.bilinovel.com">备用 1 (www.bilinovel.com)</option>
+            <option value="https://www.bilinovel.net">备用 2 (www.bilinovel.net)</option>
+            <option value="https://tw.linovelib.com">繁体站 (tw.linovelib.com)</option>
+            <option value="__custom__">自定义域名...</option>
+          </select>
+          <input id="cfgOriginCustom" type="text" class="hidden" placeholder="输入完整域名，如 https://www.xxx.com" style="margin-top: 8px;" />
         </div>
         <div class="field">
-          <label>EPUB 输出目录</label>
+          <label>EPUB 下载目录（按书名自动建子文件夹）</label>
           <input id="cfgOutDir" type="text" />
         </div>
         <div class="field">
@@ -196,6 +199,13 @@
             <option value="msedge">Microsoft Edge（推荐，免下载内核）</option>
             <option value="chrome">Google Chrome</option>
             <option value="chromium">Playwright 内置 Chromium</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>抓取浏览器窗口显示</label>
+          <select id="cfgHeadless">
+            <option value="false">显示窗口（推荐，遇到 CF 验证可手动点）</option>
+            <option value="true">后台隐藏窗口（静默抓取）</option>
           </select>
         </div>
         <div class="field">
@@ -225,6 +235,13 @@
 
 <script>
   let currentVols = [];
+  let isPaused = false;
+  const PRESET_ORIGINS = [
+    'https://www.linovelib.com',
+    'https://www.bilinovel.com',
+    'https://www.bilinovel.net',
+    'https://tw.linovelib.com'
+  ];
 
   function switchTab(name) {
     document.querySelectorAll('section').forEach(s => s.classList.add('hidden'));
@@ -292,6 +309,16 @@
     pollState();
   }
 
+  async function togglePause() {
+    const endpoint = isPaused ? '/api/tasks/resume' : '/api/tasks/pause';
+    await fetch(endpoint, { method: 'POST' });
+    pollState();
+  }
+
+  async function openDownloadDir() {
+    await fetch('/api/open-download-dir', { method: 'POST' });
+  }
+
   async function cancelTask() {
     await fetch('/api/tasks/cancel', { method: 'POST' });
   }
@@ -309,6 +336,11 @@
       document.getElementById('btnQuery').disabled = st.running;
       document.getElementById('btnCancel').disabled = !st.running;
 
+      isPaused = !!st.paused;
+      const btnPause = document.getElementById('btnPause');
+      btnPause.disabled = !st.running;
+      btnPause.textContent = isPaused ? '继续下载' : '暂停';
+
       const banner = document.getElementById('humanBanner');
       if (st.paused_message) {
         document.getElementById('humanMsg').textContent = st.paused_message;
@@ -318,7 +350,8 @@
       }
 
       const p = st.progress || {};
-      document.getElementById('progText').textContent = p.message || (st.running ? '运行中...' : '空闲');
+      const statusPrefix = isPaused ? '[已暂停] ' : '';
+      document.getElementById('progText').textContent = statusPrefix + (p.message || (st.running ? '运行中...' : '空闲'));
       const pct = p.total > 0 ? Math.round((p.current / p.total) * 100) : 0;
       document.getElementById('progCount').textContent = p.total ? `${p.current}/${p.total} (${pct}%)` : '';
       document.getElementById('progBar').style.width = pct + '%';
@@ -384,12 +417,35 @@
     loadCache();
   }
 
+  function onOriginSelectChange() {
+    const sel = document.getElementById('cfgOriginSelect').value;
+    const customInput = document.getElementById('cfgOriginCustom');
+    if (sel === '__custom__') {
+      customInput.classList.remove('hidden');
+      customInput.focus();
+    } else {
+      customInput.classList.add('hidden');
+    }
+  }
+
   async function loadConfig() {
     const resp = await fetch('/api/config');
     const c = await resp.json();
-    document.getElementById('cfgOrigin').value = c.site_origin || 'https://www.linovelib.com';
+    const origin = (c.site_origin || 'https://www.linovelib.com').replace(/\/+$/, '');
+    const sel = document.getElementById('cfgOriginSelect');
+    const customInput = document.getElementById('cfgOriginCustom');
+    if (PRESET_ORIGINS.includes(origin)) {
+      sel.value = origin;
+      customInput.classList.add('hidden');
+      customInput.value = '';
+    } else {
+      sel.value = '__custom__';
+      customInput.classList.remove('hidden');
+      customInput.value = origin;
+    }
     document.getElementById('cfgOutDir').value = c.out_dir;
     document.getElementById('cfgChannel').value = c.browser_channel;
+    document.getElementById('cfgHeadless').value = c.headless ? 'true' : 'false';
     document.getElementById('cfgMinInt').value = c.min_interval_sec;
     document.getElementById('cfgMaxInt').value = c.max_interval_sec;
     document.getElementById('cfgImgConc').value = c.image_concurrency;
@@ -397,10 +453,16 @@
   }
 
   async function saveConfig() {
+    const sel = document.getElementById('cfgOriginSelect').value;
+    const originVal = sel === '__custom__'
+      ? document.getElementById('cfgOriginCustom').value.trim()
+      : sel;
+    if (!originVal) return alert('请输入有效的站点域名');
     const body = {
-      site_origin: document.getElementById('cfgOrigin').value.trim(),
+      site_origin: originVal,
       out_dir: document.getElementById('cfgOutDir').value.trim(),
       browser_channel: document.getElementById('cfgChannel').value,
+      headless: document.getElementById('cfgHeadless').value === 'true',
       min_interval_sec: parseFloat(document.getElementById('cfgMinInt').value),
       max_interval_sec: parseFloat(document.getElementById('cfgMaxInt').value),
       image_concurrency: parseInt(document.getElementById('cfgImgConc').value, 10),

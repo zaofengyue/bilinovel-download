@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 from collections import deque
@@ -32,8 +33,11 @@ class TaskManager:
         self.store = StateStore(self.config.cache_dir)
 
         self.running: bool = False
+        self.paused: bool = False
         self.current_task: asyncio.Task | None = None
         self.cancel_event = asyncio.Event()
+        self.pause_event = asyncio.Event()
+        self.pause_event.set()  # set = running, cleared = paused
         self.human_resume_event = asyncio.Event()
         self.paused_message: str | None = None
 
@@ -60,12 +64,30 @@ class TaskManager:
         self.human_resume_event.set()
         return True
 
+    def pause(self) -> bool:
+        if not self.running or self.paused:
+            return False
+        self.paused = True
+        self.pause_event.clear()
+        self.add_log("warning", "已请求暂停：当前页完成后将挂起（不会打包残缺书），可随时点击「继续」恢复。")
+        return True
+
+    def resume(self) -> bool:
+        if not self.running or not self.paused:
+            return False
+        self.paused = False
+        self.pause_event.set()
+        self.add_log("info", "已恢复下载任务。")
+        return True
+
     def cancel(self) -> bool:
         if not self.running:
             return False
         self.cancel_event.set()
+        self.paused = False
+        self.pause_event.set()
         self.human_resume_event.set()
-        self.add_log("warning", "收到取消请求，将在当前步骤结束后停止...")
+        self.add_log("warning", "收到取消请求，将在当前步骤结束后停止（已下内容保存在缓存中，不会打包残缺书）...")
         return True
 
     async def query_catalog(self, book_id: str) -> dict[str, Any]:
@@ -110,7 +132,9 @@ class TaskManager:
             raise HTTPException(status_code=400, detail="请至少指定一个有效卷号，如 1 或 1-3")
 
         self.running = True
+        self.paused = False
         self.cancel_event.clear()
+        self.pause_event.set()
         self.paused_message = None
         self.reports = []
         self.progress = {"stage": "init", "current": 0, "total": len(volumes), "message": "准备启动..."}
@@ -137,6 +161,7 @@ class TaskManager:
                             volume_index=vol_idx,
                             catalog=cat,
                             cancel_event=self.cancel_event,
+                            pause_event=self.pause_event,
                         )
                         self.reports.append(
                             {
@@ -161,6 +186,8 @@ class TaskManager:
                 finally:
                     await scraper.close()
                     self.running = False
+                    self.paused = False
+                    self.pause_event.set()
                     self.paused_message = None
 
         self.current_task = asyncio.create_task(_runner())
@@ -168,6 +195,7 @@ class TaskManager:
     def get_state(self) -> dict[str, Any]:
         return {
             "running": self.running,
+            "paused": self.paused,
             "paused_message": self.paused_message,
             "progress": self.progress,
             "logs": list(self.logs),
@@ -240,9 +268,28 @@ async def api_start_download(req: DownloadRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/tasks/pause")
+async def api_pause() -> dict[str, Any]:
+    return {"ok": manager.pause()}
+
+
+@app.post("/api/tasks/resume")
+async def api_resume() -> dict[str, Any]:
+    return {"ok": manager.resume()}
+
+
 @app.post("/api/tasks/cancel")
 async def api_cancel() -> dict[str, Any]:
     return {"ok": manager.cancel()}
+
+
+@app.post("/api/open-download-dir")
+async def api_open_download_dir() -> dict[str, Any]:
+    p = Path(manager.config.out_dir)
+    p.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(str(p))
+    return {"ok": True, "path": str(p)}
 
 
 @app.post("/api/tasks/resume-human")

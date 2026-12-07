@@ -85,6 +85,7 @@ class ImageDownloader:
         volume_index: int,
         on_progress: Callable[[int, int], None] | None = None,
         cancel_event: asyncio.Event | None = None,
+        pause_event: asyncio.Event | None = None,
     ) -> tuple[int, int]:
         """
         Download and verify all pending/failed images for a volume.
@@ -134,9 +135,13 @@ class ImageDownloader:
 
             async def _worker(rec: ImageRecord) -> None:
                 nonlocal done_count, failed_count
+                if pause_event is not None:
+                    await pause_event.wait()
                 if cancel_event and cancel_event.is_set():
                     return
                 async with sem:
+                    if pause_event is not None:
+                        await pause_event.wait()
                     if cancel_event and cancel_event.is_set():
                         return
                     try:

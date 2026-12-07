@@ -1,23 +1,40 @@
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
 import webbrowser
 from pathlib import Path
 
-for _stream in (sys.stdout, sys.stderr):
-    if hasattr(_stream, "reconfigure"):
-        try:
-            _stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-
 if __package__ in (None, "") and not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import cli
-from core.config import AppConfig
+from core.config import AppConfig, BASE_DIR, RESOURCE_DIR
+
+
+def _ensure_safe_stdio() -> None:
+    """In PyInstaller --noconsole mode, sys.stdout/stderr are None; redirect to app.log safely."""
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = BASE_DIR / "app.log"
+    if sys.stdout is None:
+        sys.stdout = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+    if sys.stderr is None:
+        sys.stderr = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _open_folder(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(str(path))
+    else:
+        webbrowser.open(path.as_uri())
 
 
 def _open_browser_later(url: str, delay: float = 1.2) -> None:
@@ -31,26 +48,90 @@ def _open_browser_later(url: str, delay: float = 1.2) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def main() -> int:
-    # If CLI arguments are supplied (e.g. `bilinovel-downloader.exe download 2704 1`), run CLI mode.
-    if len(sys.argv) > 1:
-        return cli.main()
+def _run_smoke_test() -> int:
+    """Verify all bundled modules and assets load properly (used by CI build check)."""
+    import pystray  # noqa: F401
+    import uvicorn  # noqa: F401
+    from core.text_cleaner import RUBBISH_SECRET_MAP
+    from web import app as _app  # noqa: F401
 
-    # Double-click default mode: start local Web UI and open browser automatically.
+    assert (RESOURCE_DIR / "static" / "index.html").exists(), "Missing static/index.html"
+    assert (RESOURCE_DIR / "static" / "logo.png").exists(), "Missing static/logo.png"
+    assert len(RUBBISH_SECRET_MAP) > 100, "Missing rubbish_secret_map"
+    return 0
+
+
+def _run_web_with_tray() -> int:
     import uvicorn
+    from PIL import Image
     from web import app as web_app
 
     cfg = AppConfig.load()
     cfg.ensure_dirs()
     url = f"http://{cfg.web_host}:{cfg.web_port}"
-    print("==============================================")
-    print("  哔哩轻小说高可靠 EPUB 下载器")
-    print(f"  本地界面地址: {url}")
-    print("  关闭此窗口即可退出程序")
-    print("==============================================")
+
+    uv_config = uvicorn.Config(
+        web_app,
+        host=cfg.web_host,
+        port=cfg.web_port,
+        reload=False,
+        log_config=None,
+    )
+    server = uvicorn.Server(uv_config)
+    server_thread = threading.Thread(target=server.run, daemon=True)
+    server_thread.start()
     _open_browser_later(url)
-    uvicorn.run(web_app, host=cfg.web_host, port=cfg.web_port, reload=False)
+
+    try:
+        import pystray
+
+        logo_path = RESOURCE_DIR / "static" / "logo.png"
+        icon_img = Image.open(logo_path) if logo_path.exists() else Image.new("RGB", (64, 64), (249, 115, 22))
+
+        def on_open_web(icon, item) -> None:
+            webbrowser.open(url)
+
+        def on_open_downloads(icon, item) -> None:
+            cur_cfg = AppConfig.load()
+            _open_folder(Path(cur_cfg.out_dir))
+
+        def on_open_data(icon, item) -> None:
+            _open_folder(BASE_DIR)
+
+        def on_quit(icon, item) -> None:
+            server.should_exit = True
+            icon.stop()
+
+        menu = pystray.Menu(
+            pystray.MenuItem("打开网页界面", on_open_web, default=True),
+            pystray.MenuItem("打开下载目录", on_open_downloads),
+            pystray.MenuItem("打开数据/缓存目录", on_open_data),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出程序", on_quit),
+        )
+        tray = pystray.Icon("bilinovel-downloader", icon_img, "哔哩轻小说 EPUB 下载器", menu)
+        tray.run()
+    except Exception:
+        # Fallback if system tray is unavailable
+        server_thread.join()
+
+    server.should_exit = True
+    server_thread.join(timeout=3.0)
     return 0
+
+
+def main() -> int:
+    _ensure_safe_stdio()
+
+    if len(sys.argv) == 2 and sys.argv[1] == "--smoke-test":
+        return _run_smoke_test()
+
+    if len(sys.argv) > 1:
+        import cli
+
+        return cli.main()
+
+    return _run_web_with_tray()
 
 
 if __name__ == "__main__":
