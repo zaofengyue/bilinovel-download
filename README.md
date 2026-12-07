@@ -15,7 +15,6 @@
 ## 安装依赖
 
 ```powershell
-cd novel_downloader
 pip install -r requirements.txt
 ```
 

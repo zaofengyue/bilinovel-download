@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.pytest_cache/
 
 # Build / PyInstaller
 build/
@@ -12,22 +13,14 @@ dist/
 *.spec
 
 # Runtime data & local caches
-out/
+/out/
+/cache/
+/browser_profile/
+/config.json
 bili-config.db
-novel_downloader/out/
-novel_downloader/cache/
-novel_downloader/browser_profile/
-novel_downloader/config.json
 
-# Legacy original project files (kept locally only, not pushed to GitHub)
-/backend/
-/frontend/
-/resource/
-/bilimanga.py
-/bilinovel.py
-/main.py
-/README.md
-/requirements.txt
+# Legacy original project archive (kept locally only)
+/legacy_original/
 
 # IDE / OS
 .vscode/
