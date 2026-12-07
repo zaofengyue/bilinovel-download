@@ -450,3 +450,16 @@ class StateStore:
             if remaining and int(remaining["cnt"]) == 0:
                 conn.execute("DELETE FROM books WHERE book_id=?", (book_id,))
             return cur.rowcount > 0
+
+    def clear_all_cache(self) -> int:
+        """Delete all cached book/volume directories and DB records (never touches generated EPUBs)."""
+        for child in self.cache_dir.iterdir():
+            if child.is_dir() and child.name.startswith("book_"):
+                shutil.rmtree(child, ignore_errors=True)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM volumes")
+            deleted_vols = cur.rowcount
+            conn.execute("DELETE FROM chapters")
+            conn.execute("DELETE FROM images")
+            conn.execute("DELETE FROM books")
+            return deleted_vols

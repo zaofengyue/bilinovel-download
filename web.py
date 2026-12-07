@@ -313,6 +313,14 @@ async def api_cache() -> list[dict[str, Any]]:
     return manager.store.list_cached_volumes()
 
 
+@app.delete("/api/cache")
+async def api_clear_all_cache() -> dict[str, Any]:
+    if manager.running:
+        raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请先取消或等待完成后再清空缓存")
+    deleted = manager.store.clear_all_cache()
+    return {"ok": True, "deleted": deleted}
+
+
 @app.delete("/api/cache/{book_id}/{volume_index}")
 async def api_delete_cache(book_id: str, volume_index: int) -> dict[str, Any]:
     if manager.running:

@@ -161,7 +161,10 @@
     <div class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
         <strong>已缓存分卷（支持断点续传 / 仅重试失败项 / 本地免联网重打包）</strong>
-        <button class="secondary" onclick="loadCache()">刷新</button>
+        <div class="row">
+          <button class="secondary" id="btnRefreshCache" onclick="loadCache(true)">刷新</button>
+          <button class="danger" id="btnClearAllCache" onclick="clearAllCache()">全部删除</button>
+        </div>
       </div>
       <table>
         <thead>
@@ -390,30 +393,55 @@
     } catch (e) {}
   }
 
-  async function loadCache() {
-    const resp = await fetch('/api/cache');
-    const rows = await resp.json();
-    const tbody = document.getElementById('cacheBody');
-    if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="subtitle">暂无本地缓存记录</td></tr>';
-      return;
+  async function loadCache(showFeedback = false) {
+    const btn = document.getElementById('btnRefreshCache');
+    if (showFeedback && btn) {
+      btn.disabled = true;
+      btn.textContent = '刷新中...';
     }
-    tbody.innerHTML = rows.map(r => {
-      const cls = r.status === 'done' ? 'badge-done' : 'badge-inc';
-      return `<tr>
-        <td>${escapeHtml(r.book_id)}</td>
-        <td>${escapeHtml(r.book_title || '-')}</td>
-        <td>[${r.volume_index}] ${escapeHtml(r.volume_name)}</td>
-        <td>${r.done_chapters}/${r.total_chapters}</td>
-        <td>${r.done_images}/${r.total_images}</td>
-        <td><span class="badge ${cls}">${escapeHtml(r.status)}</span></td>
-        <td class="row">
-          <button class="secondary" onclick="startDownload('${r.book_id}', '${r.volume_index}')">续传/重试</button>
-          <button class="secondary" onclick="repack('${r.book_id}', ${r.volume_index})">重打包</button>
-          <button class="danger" data-label="${escapeHtml((r.book_title || r.book_id) + ' - ' + r.volume_name)}" onclick="deleteCache('${r.book_id}', ${r.volume_index}, this.dataset.label)">删除</button>
-        </td>
-      </tr>`;
-    }).join('');
+    try {
+      const resp = await fetch('/api/cache', { cache: 'no-store' });
+      const rows = await resp.json();
+      const tbody = document.getElementById('cacheBody');
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="subtitle">暂无本地缓存记录</td></tr>';
+      } else {
+        tbody.innerHTML = rows.map(r => {
+          const cls = r.status === 'done' ? 'badge-done' : 'badge-inc';
+          return `<tr>
+            <td>${escapeHtml(r.book_id)}</td>
+            <td>${escapeHtml(r.book_title || '-')}</td>
+            <td>[${r.volume_index}] ${escapeHtml(r.volume_name)}</td>
+            <td>${r.done_chapters}/${r.total_chapters}</td>
+            <td>${r.done_images}/${r.total_images}</td>
+            <td><span class="badge ${cls}">${escapeHtml(r.status)}</span></td>
+            <td class="row">
+              <button class="secondary" onclick="startDownload('${r.book_id}', '${r.volume_index}')">续传/重试</button>
+              <button class="secondary" onclick="repack('${r.book_id}', ${r.volume_index})">重打包</button>
+              <button class="danger" data-label="${escapeHtml((r.book_title || r.book_id) + ' - ' + r.volume_name)}" onclick="deleteCache('${r.book_id}', ${r.volume_index}, this.dataset.label)">删除</button>
+            </td>
+          </tr>`;
+        }).join('');
+      }
+      if (showFeedback && btn) {
+        btn.textContent = '已刷新';
+        setTimeout(() => { btn.textContent = '刷新'; btn.disabled = false; }, 900);
+      }
+    } catch (e) {
+      if (showFeedback && btn) {
+        btn.textContent = '刷新';
+        btn.disabled = false;
+      }
+      if (showFeedback) alert('刷新缓存列表失败: ' + e.message);
+    }
+  }
+
+  async function clearAllCache() {
+    if (!confirm('确认删除全部本地缓存吗？\n（仅清理 data/cache 缓存文件，不会删除 download/ 中已生成的 EPUB 电子书）')) return;
+    const resp = await fetch('/api/cache', { method: 'DELETE' });
+    const data = await resp.json();
+    if (!resp.ok) return alert(data.detail || '全部删除失败');
+    loadCache(false);
   }
 
   async function repack(bookId, volumeIndex) {
