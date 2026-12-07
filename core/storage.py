@@ -348,11 +348,12 @@ class StateStore:
             if preferred_key is not None:
                 key = preferred_key
             else:
+                # Reserve '000' exclusively for the volume cover; auto-numbered body images start at '001'
                 count_row = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM images WHERE book_id=? AND volume_index=?",
                     (book_id, volume_index),
                 ).fetchone()
-                idx = int(count_row["cnt"])
+                idx = max(1, int(count_row["cnt"]))
                 key = f"{idx:03d}"
                 # Avoid collision if preferred_key was used earlier
                 while conn.execute(

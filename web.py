@@ -224,6 +224,7 @@ class ConfigUpdate(BaseModel):
     out_dir: str | None = None
     min_interval_sec: float | None = None
     max_interval_sec: float | None = None
+    chapter_concurrency: int | None = None
     image_concurrency: int | None = None
     max_retries: int | None = None
     browser_channel: str | None = None
@@ -248,6 +249,7 @@ async def update_config(payload: ConfigUpdate) -> dict[str, Any]:
     manager.config.__post_init__()
     if manager.config.max_interval_sec < manager.config.min_interval_sec:
         manager.config.max_interval_sec = manager.config.min_interval_sec
+    manager.config.chapter_concurrency = max(1, min(4, int(manager.config.chapter_concurrency)))
     manager.config.ensure_dirs()
     manager.config.save()
     return asdict(manager.config)

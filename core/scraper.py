@@ -277,46 +277,40 @@ class BiliNovelScraper:
         records = self.store.get_chapters(book_id, volume_index)
         total_chaps = len(records)
         all_warnings: list[str] = []
+        completed_chaps = 0
+        progress_lock = asyncio.Lock()
 
-        self._log("info", f"开始抓取《{catalog.title} - {vol.volume_name}》，共 {total_chaps} 章")
+        concurrency = 1 if forward_repair_indices else max(1, min(4, int(getattr(self.config, "chapter_concurrency", 2))))
+        self._log("info", f"开始抓取《{catalog.title} - {vol.volume_name}》，共 {total_chaps} 章（并发标签页: {concurrency}）")
 
-        for idx, rec in enumerate(records):
+        async def _process_chapter(idx: int, rec: ChapterRecord) -> None:
+            nonlocal completed_chaps
             if pause_event is not None:
                 await pause_event.wait()
             if cancel_event and cancel_event.is_set():
-                self._log("warning", "任务已取消")
-                break
+                return
 
             # Resume check: skip already completed chapters whose file still exists
             if rec.status == "done" and rec.content_path and Path(rec.content_path).exists():
                 self._log("info", f"[跳过已缓存] ({idx + 1}/{total_chaps}) {rec.title}")
-                all_warnings.extend(rec.warnings)
-                self._emit_progress(
-                    {
-                        "stage": "chapters",
-                        "book_id": book_id,
-                        "volume_index": volume_index,
-                        "current": idx + 1,
-                        "total": total_chaps,
-                        "message": f"跳过已缓存: {rec.title}",
-                    }
-                )
-                continue
+                async with progress_lock:
+                    all_warnings.extend(rec.warnings)
+                    completed_chaps += 1
+                    self._emit_progress(
+                        {
+                            "stage": "chapters",
+                            "book_id": book_id,
+                            "volume_index": volume_index,
+                            "current": completed_chaps,
+                            "total": total_chaps,
+                            "message": f"跳过已缓存: {rec.title}",
+                        }
+                    )
+                return
 
             current_url = chap_urls[idx]
             need_next_chap_url = idx in forward_repair_indices
             is_color_chap = bool(color_chapter_title and rec.title == color_chapter_title)
-
-            self._emit_progress(
-                {
-                    "stage": "chapters",
-                    "book_id": book_id,
-                    "volume_index": volume_index,
-                    "current": idx + 1,
-                    "total": total_chaps,
-                    "message": f"正在下载: {rec.title}",
-                }
-            )
 
             try:
                 if _is_broken_url(current_url):
@@ -336,7 +330,20 @@ class BiliNovelScraper:
                 dest_path = chapters_dir / f"{idx:03d}.html"
                 atomic_write_text(dest_path, chap_html)
                 self.store.mark_chapter_done(book_id, volume_index, idx, str(dest_path), page_count, chap_warnings)
-                all_warnings.extend(chap_warnings)
+
+                async with progress_lock:
+                    all_warnings.extend(chap_warnings)
+                    completed_chaps += 1
+                    self._emit_progress(
+                        {
+                            "stage": "chapters",
+                            "book_id": book_id,
+                            "volume_index": volume_index,
+                            "current": completed_chaps,
+                            "total": total_chaps,
+                            "message": f"已完成: {rec.title}",
+                        }
+                    )
 
                 if need_next_chap_url and next_chap_url and idx + 1 < total_chaps:
                     chap_urls[idx + 1] = next_chap_url
@@ -345,10 +352,45 @@ class BiliNovelScraper:
 
             except asyncio.CancelledError:
                 self._log("warning", f"章节下载已取消: {rec.title}")
-                break
             except Exception as e:
                 self.store.mark_chapter_failed(book_id, volume_index, idx, str(e))
                 self._log("error", f"章节下载失败 ({idx + 1}/{total_chaps}) {rec.title}: {e}")
+                async with progress_lock:
+                    completed_chaps += 1
+                    self._emit_progress(
+                        {
+                            "stage": "chapters",
+                            "book_id": book_id,
+                            "volume_index": volume_index,
+                            "current": completed_chaps,
+                            "total": total_chaps,
+                            "message": f"失败: {rec.title}",
+                        }
+                    )
+
+        if concurrency == 1:
+            for idx, rec in enumerate(records):
+                if cancel_event and cancel_event.is_set():
+                    self._log("warning", "任务已取消")
+                    break
+                await _process_chapter(idx, rec)
+        else:
+            # Process color chapter first (if any) so cover image '000' is deterministically registered
+            color_items = [(i, r) for i, r in enumerate(records) if color_chapter_title and r.title == color_chapter_title]
+            body_items = [(i, r) for i, r in enumerate(records) if not (color_chapter_title and r.title == color_chapter_title)]
+            for idx, rec in color_items:
+                if cancel_event and cancel_event.is_set():
+                    break
+                await _process_chapter(idx, rec)
+
+            sem = asyncio.Semaphore(concurrency)
+
+            async def _bounded(idx: int, rec: ChapterRecord) -> None:
+                async with sem:
+                    await _process_chapter(idx, rec)
+
+            if not (cancel_event and cancel_event.is_set()):
+                await asyncio.gather(*(_bounded(i, r) for i, r in body_items))
 
         # Download & verify all registered images
         if not (cancel_event and cancel_event.is_set()):

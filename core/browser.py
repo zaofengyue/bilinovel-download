@@ -133,8 +133,11 @@ class BrowserSession:
         self._on_pause_for_human = on_pause_for_human
         self._pw = None
         self._context = None
-        self._page = None
-        self._lock = asyncio.Lock()
+        self._pages: list = []
+        self._page_pool: asyncio.Queue | None = None
+        self._start_lock = asyncio.Lock()
+        self._human_check_lock = asyncio.Lock()
+        self._allow_full_resources = False
 
     def _log(self, level: str, msg: str) -> None:
         if self._on_log:
@@ -143,51 +146,71 @@ class BrowserSession:
     async def start(self) -> None:
         if self._context is not None:
             return
-        from playwright.async_api import async_playwright
+        async with self._start_lock:
+            if self._context is not None:
+                return
+            from playwright.async_api import async_playwright
 
-        self.config.ensure_dirs()
-        self._pw = await async_playwright().start()
+            self.config.ensure_dirs()
+            self._pw = await async_playwright().start()
 
-        launch_kwargs = {
-            "user_data_dir": self.config.user_data_dir,
-            "headless": self.config.headless,
-            "viewport": {"width": 1280, "height": 860},
-            "args": ["--disable-blink-features=AutomationControlled"],
-        }
-        channel = (self.config.browser_channel or "").strip().lower()
-        if channel in ("msedge", "chrome"):
-            launch_kwargs["channel"] = channel
+            launch_kwargs = {
+                "user_data_dir": self.config.user_data_dir,
+                "headless": self.config.headless,
+                "viewport": {"width": 1280, "height": 860},
+                "args": ["--disable-blink-features=AutomationControlled"],
+            }
+            channel = (self.config.browser_channel or "").strip().lower()
+            if channel in ("msedge", "chrome"):
+                launch_kwargs["channel"] = channel
 
-        try:
-            self._context = await self._pw.chromium.launch_persistent_context(**launch_kwargs)
-        except Exception as e:
-            if "channel" in launch_kwargs:
-                self._log("warning", f"启动 {channel} 失败 ({e})，尝试回退到 Playwright 内置 Chromium...")
-                launch_kwargs.pop("channel", None)
+            try:
                 self._context = await self._pw.chromium.launch_persistent_context(**launch_kwargs)
-            else:
-                raise
+            except Exception as e:
+                if "channel" in launch_kwargs:
+                    self._log("warning", f"启动 {channel} 失败 ({e})，尝试回退到 Playwright 内置 Chromium...")
+                    launch_kwargs.pop("channel", None)
+                    self._context = await self._pw.chromium.launch_persistent_context(**launch_kwargs)
+                else:
+                    raise
 
-        # Set night=1 cookie for the configured site domain to match site reading mode
-        host = urlparse(self.config.normalized_origin()).hostname or "www.linovelib.com"
-        await self._context.add_cookies(
-            [{"name": "night", "value": "1", "domain": host, "path": "/"}]
-        )
+            # Set night=1 cookie for the configured site domain to match site reading mode
+            host = urlparse(self.config.normalized_origin()).hostname or "www.linovelib.com"
+            await self._context.add_cookies(
+                [{"name": "night", "value": "1", "domain": host, "path": "/"}]
+            )
 
-        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-        self._page.set_default_timeout(self.config.page_timeout_ms)
+            # Block ads, analytics, media, and (during normal scraping) images/fonts for 2-3x faster page loads
+            async def _route_handler(route) -> None:
+                req = route.request
+                url = req.url
+                if any(bad in url for bad in BLOCKED_URL_PATTERNS) or req.resource_type == "media":
+                    await route.abort()
+                elif not self._allow_full_resources and req.resource_type in ("image", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
 
-        # Block heavy/unnecessary third-party resources (ads, trackers, media)
-        async def _route_handler(route) -> None:
-            req = route.request
-            url = req.url
-            if any(bad in url for bad in BLOCKED_URL_PATTERNS) or req.resource_type in ("media",):
-                await route.abort()
-            else:
-                await route.continue_()
+            await self._context.route("**/*", _route_handler)
 
-        await self._context.route("**/*", _route_handler)
-        self._log("info", f"浏览器会话已启动 (channel={channel or 'chromium'}, headless={self.config.headless})")
+            # Initialize multi-tab page pool
+            tab_count = max(1, min(4, int(getattr(self.config, "chapter_concurrency", 2))))
+            self._pages = []
+            self._page_pool = asyncio.Queue()
+            first_page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+            first_page.set_default_timeout(self.config.page_timeout_ms)
+            self._pages.append(first_page)
+            self._page_pool.put_nowait(first_page)
+            for _ in range(tab_count - 1):
+                p = await self._context.new_page()
+                p.set_default_timeout(self.config.page_timeout_ms)
+                self._pages.append(p)
+                self._page_pool.put_nowait(p)
+
+            self._log(
+                "info",
+                f"浏览器会话已启动 (channel={channel or 'chromium'}, headless={self.config.headless}, tabs={tab_count})",
+            )
 
     async def close(self) -> None:
         if self._context is not None:
@@ -196,7 +219,8 @@ class BrowserSession:
             except Exception:
                 pass
             self._context = None
-            self._page = None
+            self._pages = []
+            self._page_pool = None
         if self._pw is not None:
             try:
                 await self._pw.stop()
@@ -217,32 +241,37 @@ class BrowserSession:
         return any(marker in combined for marker in VERIFICATION_MARKERS)
 
     async def _handle_human_check(self, url: str) -> None:
-        msg = f"访问 {url} 时遇到站点校验或限流页面。请在打开的浏览器窗口中手动完成验证后继续。"
-        self._log("warning", msg)
-        if self._on_pause_for_human:
-            await self._on_pause_for_human(msg)
-        else:
-            # Fallback if no interactive callback is provided: raise cleanly instead of infinite loop
-            raise RuntimeError(msg)
+        async with self._human_check_lock:
+            msg = f"访问 {url} 时遇到站点校验或限流页面。请在打开的浏览器窗口中手动完成验证后继续。"
+            self._log("warning", msg)
+            if self._on_pause_for_human:
+                self._allow_full_resources = True
+                try:
+                    await self._on_pause_for_human(msg)
+                finally:
+                    self._allow_full_resources = False
+            else:
+                # Fallback if no interactive callback is provided: raise cleanly instead of infinite loop
+                raise RuntimeError(msg)
 
     async def fetch_html(self, url: str, wait_selector: str | None = None) -> str:
         """Navigate to URL with retries, timeout, and human-check pause handling."""
-        async with self._lock:
-            await self.start()
-            assert self._page is not None
-
+        await self.start()
+        assert self._page_pool is not None
+        page = await self._page_pool.get()
+        try:
             last_err: Exception | None = None
             for attempt in range(1, self.config.max_retries + 1):
                 try:
-                    resp = await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
                     status = resp.status if resp is not None else None
                     if wait_selector:
                         try:
-                            await self._page.wait_for_selector(wait_selector, timeout=8000)
+                            await page.wait_for_selector(wait_selector, timeout=8000)
                         except Exception:
                             pass
-                    title = await self._page.title()
-                    html = await self._page.content()
+                    title = await page.title()
+                    html = await page.content()
                     if await self._is_blocked_or_challenge(html, title, status=status):
                         await self._handle_human_check(url)
                         continue
@@ -255,27 +284,29 @@ class BrowserSession:
                     await asyncio.sleep(backoff)
 
             raise RuntimeError(f"多次重试后仍无法加载页面 {url}: {last_err}")
+        finally:
+            self._page_pool.put_nowait(page)
 
     async def fetch_chapter_page(self, url: str) -> ChapterPageSnapshot:
         """Load a chapter page and extract clean #TextContent in one JS round-trip."""
-        async with self._lock:
-            await self.start()
-            assert self._page is not None
-
+        await self.start()
+        assert self._page_pool is not None
+        page = await self._page_pool.get()
+        try:
             last_err: Exception | None = None
             for attempt in range(1, self.config.max_retries + 1):
                 try:
-                    resp = await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
                     status = resp.status if resp is not None else None
                     # Wait for #TextContent to render (handles dynamic styles/scripts cleanly without blind sleep)
                     try:
-                        await self._page.wait_for_selector("#TextContent", timeout=10000)
+                        await page.wait_for_selector("#TextContent", timeout=10000)
                     except Exception:
                         pass
                     # Brief settle for inline anti-scrape scripts to apply computed styles
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.35)
 
-                    data = await self._page.evaluate(EXTRACT_CHAPTER_JS)
+                    data = await page.evaluate(EXTRACT_CHAPTER_JS)
                     if not data.get("found"):
                         title = str(data.get("title") or "")
                         full_html = str(data.get("fullHtml") or "")
@@ -300,22 +331,29 @@ class BrowserSession:
                     await asyncio.sleep(backoff)
 
             raise RuntimeError(f"多次重试后仍无法抓取正文页 {url}: {last_err}")
+        finally:
+            self._page_pool.put_nowait(page)
 
     async def get_cookies_header(self) -> tuple[str, str]:
         """Return (cookie_header, user_agent) from the active browser context for httpx image requests."""
         await self.start()
-        assert self._context is not None and self._page is not None
-        cookies = await self._context.cookies()
-        cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-        ua = await self._page.evaluate("() => navigator.userAgent")
-        return cookie_str, str(ua)
+        assert self._context is not None and self._page_pool is not None
+        page = await self._page_pool.get()
+        try:
+            cookies = await self._context.cookies()
+            cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+            ua = await page.evaluate("() => navigator.userAgent")
+            return cookie_str, str(ua)
+        finally:
+            self._page_pool.put_nowait(page)
 
     async def fetch_binary_via_browser(self, url: str) -> bytes:
         """Fallback: fetch an image binary inside the browser context if httpx gets 403."""
-        async with self._lock:
-            await self.start()
-            assert self._page is not None
-            b64: str = await self._page.evaluate(
+        await self.start()
+        assert self._page_pool is not None
+        page = await self._page_pool.get()
+        try:
+            b64: str = await page.evaluate(
                 """
                 async (imgUrl) => {
                     const resp = await fetch(imgUrl, { credentials: 'include' });
@@ -333,3 +371,5 @@ class BrowserSession:
                 url,
             )
             return base64.b64decode(b64)
+        finally:
+            self._page_pool.put_nowait(page)

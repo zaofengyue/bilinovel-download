@@ -220,6 +220,10 @@
           <input id="cfgMaxInt" type="number" step="0.5" min="0" />
         </div>
         <div class="field">
+          <label>章节并发标签页数（1~4，推荐 2~3）</label>
+          <input id="cfgChapConc" type="number" min="1" max="4" />
+        </div>
+        <div class="field">
           <label>插图并发下载数</label>
           <input id="cfgImgConc" type="number" min="1" max="12" />
         </div>
@@ -480,6 +484,7 @@
     document.getElementById('cfgHeadless').value = c.headless ? 'true' : 'false';
     document.getElementById('cfgMinInt').value = c.min_interval_sec;
     document.getElementById('cfgMaxInt').value = c.max_interval_sec;
+    document.getElementById('cfgChapConc').value = c.chapter_concurrency || 2;
     document.getElementById('cfgImgConc').value = c.image_concurrency;
     document.getElementById('cfgRetries').value = c.max_retries;
   }
@@ -497,6 +502,7 @@
       headless: document.getElementById('cfgHeadless').value === 'true',
       min_interval_sec: parseFloat(document.getElementById('cfgMinInt').value),
       max_interval_sec: parseFloat(document.getElementById('cfgMaxInt').value),
+      chapter_concurrency: parseInt(document.getElementById('cfgChapConc').value, 10),
       image_concurrency: parseInt(document.getElementById('cfgImgConc').value, 10),
       max_retries: parseInt(document.getElementById('cfgRetries').value, 10)
     };

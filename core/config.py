@@ -44,8 +44,10 @@ class AppConfig:
     cache_dir: str = "data/cache" if getattr(sys, "frozen", False) else "cache"
     user_data_dir: str = "data/browser_profile" if getattr(sys, "frozen", False) else "browser_profile"
     # Interval between chapter page loads (seconds)
-    min_interval_sec: float = 2.0
-    max_interval_sec: float = 4.0
+    min_interval_sec: float = 1.0
+    max_interval_sec: float = 2.0
+    # Concurrent browser tabs for chapter scraping (recommended 2-3; too high may trigger CF 429)
+    chapter_concurrency: int = 2
     # Image download concurrency
     image_concurrency: int = 4
     # Network timeouts & retries
