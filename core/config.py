@@ -10,23 +10,20 @@ from typing import Any
 
 def _default_data_dir() -> Path:
     if getattr(sys, "frozen", False):
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            return Path(local_app_data) / "BiliNovelDownloader"
-        return Path.home() / ".bilinovel_downloader"
+        return Path(sys.executable).resolve().parent / "data"
     return Path(__file__).resolve().parent.parent
 
 
 def _default_download_dir() -> Path:
     if getattr(sys, "frozen", False):
-        return Path.home() / "Downloads" / "BiliNovel"
+        return Path(sys.executable).resolve().parent / "download"
     return Path(__file__).resolve().parent.parent / "download"
 
 
 if getattr(sys, "frozen", False):
-    # Writable per-user app data directory (never clutters Desktop where .exe is placed)
+    # Portable data directory inside the extracted app folder
     BASE_DIR = _default_data_dir()
-    # Read-only bundled resource directory inside PyInstaller _MEIPASS
+    # Read-only bundled resource directory (_internal/ in PyInstaller --onedir)
     RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
 else:
     BASE_DIR = Path(__file__).resolve().parent.parent

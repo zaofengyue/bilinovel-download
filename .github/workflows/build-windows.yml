@@ -36,13 +36,13 @@ jobs:
         run: |
           python -m compileall -q core cli.py web.py launcher.py
 
-      - name: Build Windows single-file EXE with PyInstaller
+      - name: Build Windows portable ZIP with PyInstaller
         shell: pwsh
         run: |
           pyinstaller `
             --noconfirm `
             --clean `
-            --onefile `
+            --onedir `
             --noconsole `
             --name bilinovel-downloader `
             --paths . `
@@ -61,10 +61,15 @@ jobs:
       - name: Smoke test built EXE
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath ".\dist\bilinovel-downloader.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          $p = Start-Process -FilePath ".\dist\bilinovel-downloader\bilinovel-downloader.exe" -ArgumentList "--smoke-test" -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             throw "Smoke test failed with exit code $($p.ExitCode)"
           }
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\bilinovel-downloader" -DestinationPath "dist\bilinovel-downloader-windows.zip" -Force
 
       - name: Publish rolling Latest Release (manual run with latest)
         if: github.event_name == 'workflow_dispatch' && (inputs.release_tag == '' || inputs.release_tag == 'latest')
@@ -72,14 +77,14 @@ jobs:
         with:
           tag_name: latest
           name: Latest Build
-          body: 自动构建的最新 Windows 单文件版（基于提交 `${{ github.sha }}`）。
+          body: 自动构建的最新 Windows 绿色压缩包（解压即用，基于提交 `${{ github.sha }}`）。
           prerelease: true
-          files: dist/bilinovel-downloader.exe
+          files: dist/bilinovel-downloader-windows.zip
 
       - name: Create Versioned GitHub Release (tag push or manual version)
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.release_tag != 'latest')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          files: dist/bilinovel-downloader.exe
+          files: dist/bilinovel-downloader-windows.zip
           generate_release_notes: true
