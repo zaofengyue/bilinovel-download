@@ -8,37 +8,41 @@ from pathlib import Path
 from typing import Any
 
 
-def _default_data_dir() -> Path:
+def _app_root() -> Path:
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "data"
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 
-def _default_download_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "download"
-    return Path(__file__).resolve().parent.parent / "download"
-
+APP_ROOT = _app_root()
 
 if getattr(sys, "frozen", False):
     # Portable data directory inside the extracted app folder
-    BASE_DIR = _default_data_dir()
+    BASE_DIR = APP_ROOT / "data"
     # Read-only bundled resource directory (_internal/ in PyInstaller --onedir)
-    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_ROOT))
 else:
-    BASE_DIR = Path(__file__).resolve().parent.parent
-    RESOURCE_DIR = BASE_DIR
+    BASE_DIR = APP_ROOT
+    RESOURCE_DIR = APP_ROOT
 
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
+
+
+def _resolve_portable_path(raw: str, default_rel: str) -> str:
+    val = (raw or "").strip() or default_rel
+    p = Path(val)
+    if p.is_absolute():
+        return str(p)
+    return str((APP_ROOT / p).resolve())
 
 
 @dataclass
 class AppConfig:
     # Target BiliNovel domain (supports linovelib.com / bilinovel.com / bilinovel.net / tw.linovelib.com)
     site_origin: str = "https://www.linovelib.com"
-    out_dir: str = str(_default_download_dir())
-    cache_dir: str = str(BASE_DIR / "cache")
-    user_data_dir: str = str(BASE_DIR / "browser_profile")
+    out_dir: str = "download"
+    cache_dir: str = "data/cache" if getattr(sys, "frozen", False) else "cache"
+    user_data_dir: str = "data/browser_profile" if getattr(sys, "frozen", False) else "browser_profile"
     # Interval between chapter page loads (seconds)
     min_interval_sec: float = 2.0
     max_interval_sec: float = 4.0
@@ -55,6 +59,15 @@ class AppConfig:
     # Web server host/port
     web_host: str = "127.0.0.1"
     web_port: int = 8765
+
+    def __post_init__(self) -> None:
+        self.out_dir = _resolve_portable_path(self.out_dir, "download")
+        self.cache_dir = _resolve_portable_path(
+            self.cache_dir, "data/cache" if getattr(sys, "frozen", False) else "cache"
+        )
+        self.user_data_dir = _resolve_portable_path(
+            self.user_data_dir, "data/browser_profile" if getattr(sys, "frozen", False) else "browser_profile"
+        )
 
     def normalized_origin(self) -> str:
         origin = (self.site_origin or "https://www.linovelib.com").strip().rstrip("/")

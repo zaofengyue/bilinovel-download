@@ -69,6 +69,9 @@ jobs:
       - name: Package portable ZIP
         shell: pwsh
         run: |
+          # Clean any runtime files generated during smoke test so ZIP stays 100% clean
+          Remove-Item -Path "dist\bilinovel-downloader\data" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "dist\bilinovel-downloader\download" -Recurse -Force -ErrorAction SilentlyContinue
           Compress-Archive -Path "dist\bilinovel-downloader" -DestinationPath "dist\bilinovel-downloader-windows.zip" -Force
 
       - name: Publish rolling Latest Release (manual run with latest)
