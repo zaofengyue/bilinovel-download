@@ -93,9 +93,17 @@
     .badge-done { background: rgba(34,197,94,0.2); color: #86efac; }
     .badge-inc { background: rgba(234,179,8,0.2); color: #fde047; }
     .hidden { display: none; }
-    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
-    .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
-    .field input, .field select { width: 100%; }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 20px; }
+    .field.full { grid-column: 1 / -1; }
+    .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    .field input, .field select { width: 100%; height: 40px; }
+    .settings-footer {
+      margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);
+      display: flex; justify-content: flex-end; align-items: center; gap: 12px;
+    }
+    @media (max-width: 640px) {
+      .form-grid { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
@@ -181,6 +189,13 @@
   <section id="tab-settings" class="hidden">
     <div class="card">
       <div class="form-grid">
+        <div class="field full">
+          <label>EPUB 下载目录（按书名自动建子文件夹）</label>
+          <div class="row" style="flex-wrap: nowrap;">
+            <input id="cfgOutDir" type="text" style="flex: 1;" />
+            <button type="button" class="secondary" id="btnBrowseDir" onclick="browseDir()" style="white-space: nowrap; height: 40px;">浏览...</button>
+          </div>
+        </div>
         <div class="field">
           <label>哔哩轻小说域名</label>
           <select id="cfgOriginSelect" onchange="onOriginSelectChange()">
@@ -191,13 +206,6 @@
             <option value="__custom__">自定义域名...</option>
           </select>
           <input id="cfgOriginCustom" type="text" class="hidden" placeholder="输入完整域名，如 https://www.xxx.com" style="margin-top: 8px;" />
-        </div>
-        <div class="field">
-          <label>EPUB 下载目录（按书名自动建子文件夹）</label>
-          <div class="row" style="flex-wrap: nowrap;">
-            <input id="cfgOutDir" type="text" style="flex: 1;" />
-            <button type="button" class="secondary" id="btnBrowseDir" onclick="browseDir()" style="white-space: nowrap;">浏览...</button>
-          </div>
         </div>
         <div class="field">
           <label>浏览器内核</label>
@@ -215,6 +223,10 @@
           </select>
         </div>
         <div class="field">
+          <label>最大重试次数</label>
+          <input id="cfgRetries" type="number" min="1" max="10" />
+        </div>
+        <div class="field">
           <label>最小请求间隔（秒）</label>
           <input id="cfgMinInt" type="number" step="0.5" min="0" />
         </div>
@@ -227,17 +239,13 @@
           <input id="cfgChapConc" type="number" min="1" max="4" />
         </div>
         <div class="field">
-          <label>插图并发下载数</label>
+          <label>插图并发下载数（1~12）</label>
           <input id="cfgImgConc" type="number" min="1" max="12" />
         </div>
-        <div class="field">
-          <label>最大重试次数</label>
-          <input id="cfgRetries" type="number" min="1" max="10" />
-        </div>
       </div>
-      <div class="row" style="margin-top: 16px;">
-        <button class="primary" onclick="saveConfig()">保存配置</button>
+      <div class="settings-footer">
         <span id="cfgSavedMsg" class="subtitle"></span>
+        <button class="primary" onclick="saveConfig()">保存配置</button>
       </div>
     </div>
   </section>
