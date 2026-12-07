@@ -101,8 +101,16 @@ class AppConfig:
     def save(self, path: Path | None = None) -> None:
         cfg_path = path or DEFAULT_CONFIG_PATH
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = asdict(self)
+        # Keep default paths under APP_ROOT relative so the folder stays portable if moved
+        for key in ("out_dir", "cache_dir", "user_data_dir"):
+            try:
+                rel = Path(payload[key]).resolve().relative_to(APP_ROOT.resolve())
+                payload[key] = rel.as_posix()
+            except ValueError:
+                pass
         tmp = cfg_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(cfg_path)
 
 

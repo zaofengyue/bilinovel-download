@@ -343,6 +343,9 @@ class BiliNovelScraper:
                     self.store.ensure_chapter(book_id, volume_index, idx + 1, chap_titles[idx + 1], next_chap_url)
                     self._log("info", f"已正向修复下一章链接: {chap_titles[idx + 1]} -> {next_chap_url}")
 
+            except asyncio.CancelledError:
+                self._log("warning", f"章节下载已取消: {rec.title}")
+                break
             except Exception as e:
                 self.store.mark_chapter_failed(book_id, volume_index, idx, str(e))
                 self._log("error", f"章节下载失败 ({idx + 1}/{total_chaps}) {rec.title}: {e}")
@@ -499,7 +502,7 @@ class BiliNovelScraper:
                 break
 
         combined = "\n".join(p for p in pages_html if p)
-        if not combined.strip():
+        if not combined.strip() and not (is_color_chap and first_image_seen):
             raise ValueError("章节所有分页清洗后内容均为空")
 
         return combined, page_no, warnings, next_chap_url

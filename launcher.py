@@ -99,6 +99,12 @@ def _run_web_with_tray() -> int:
             _open_folder(BASE_DIR)
 
         def on_quit(icon, item) -> None:
+            try:
+                from web import manager as task_manager
+
+                task_manager.cancel()
+            except Exception:
+                pass
             server.should_exit = True
             icon.stop()
 

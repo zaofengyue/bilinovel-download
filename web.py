@@ -244,6 +244,9 @@ async def update_config(payload: ConfigUpdate) -> dict[str, Any]:
     data = payload.model_dump(exclude_none=True)
     for k, v in data.items():
         setattr(manager.config, k, v)
+    manager.config.__post_init__()
+    if manager.config.max_interval_sec < manager.config.min_interval_sec:
+        manager.config.max_interval_sec = manager.config.min_interval_sec
     manager.config.ensure_dirs()
     manager.config.save()
     return asdict(manager.config)
