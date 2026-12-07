@@ -40,6 +40,8 @@ def _resolve_portable_path(raw: str, default_rel: str) -> str:
 class AppConfig:
     # Target BiliNovel domain (supports linovelib.com / bilinovel.com / bilinovel.net / tw.linovelib.com)
     site_origin: str = "https://www.linovelib.com"
+    # Novel text OpenCC conversion during EPUB build: "none" | "t2s" | "tw2sp" | "s2t"
+    text_convert: str = "none"
     out_dir: str = "download"
     cache_dir: str = "data/cache" if getattr(sys, "frozen", False) else "cache"
     user_data_dir: str = "data/browser_profile" if getattr(sys, "frozen", False) else "browser_profile"

@@ -431,7 +431,13 @@ class BiliNovelScraper:
                     "message": "正在打包并自检 EPUB...",
                 }
             )
-            epub_result = build_volume_epub(self.store, book_id, volume_index, Path(self.config.out_dir))
+            epub_result = build_volume_epub(
+                self.store,
+                book_id,
+                volume_index,
+                Path(self.config.out_dir),
+                text_convert=self.config.text_convert,
+            )
             report.epub_result = epub_result
             self.store.upsert_volume(
                 book_id=book_id,

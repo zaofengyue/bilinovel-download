@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import threading
 import time
@@ -52,13 +53,23 @@ def _run_smoke_test() -> int:
     """Verify all bundled modules and assets load properly (used by CI build check)."""
     import pystray  # noqa: F401
     import uvicorn  # noqa: F401
+    from opencc import OpenCC
     from core.text_cleaner import RUBBISH_SECRET_MAP
     from web import app as _app  # noqa: F401
 
     assert (RESOURCE_DIR / "static" / "index.html").exists(), "Missing static/index.html"
     assert (RESOURCE_DIR / "static" / "logo.png").exists(), "Missing static/logo.png"
     assert len(RUBBISH_SECRET_MAP) > 100, "Missing rubbish_secret_map"
+    assert OpenCC("t2s").convert("繁體測試") == "繁体测试", "OpenCC dictionary bundle broken"
     return 0
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.4):
+            return True
+    except OSError:
+        return False
 
 
 def _run_web_with_tray() -> int:
@@ -69,6 +80,11 @@ def _run_web_with_tray() -> int:
     cfg = AppConfig.load()
     cfg.ensure_dirs()
     url = f"http://{cfg.web_host}:{cfg.web_port}"
+
+    # Single-instance guard: if already running, just open the existing Web UI and exit cleanly
+    if _is_port_in_use(cfg.web_host, cfg.web_port):
+        webbrowser.open(url)
+        return 0
 
     uv_config = uvicorn.Config(
         web_app,

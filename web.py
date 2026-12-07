@@ -11,14 +11,16 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core.config import AppConfig, RESOURCE_DIR, parse_volume_spec
-from core.epub_builder import build_volume_epub
+from core.bookshelf import BookshelfStore
+from core.config import AppConfig, BASE_DIR, RESOURCE_DIR, parse_volume_spec
+from core.epub_builder import VALID_CONVERT_MODES, build_volume_epub
+from core.image_downloader import validate_and_normalize_image
 from core.scraper import BiliNovelScraper
 from core.storage import StateStore
 
@@ -32,6 +34,7 @@ class TaskManager:
         self.config = AppConfig.load()
         self.config.ensure_dirs()
         self.store = StateStore(self.config.cache_dir)
+        self.bookshelf = BookshelfStore(BASE_DIR)
 
         self.running: bool = False
         self.paused: bool = False
@@ -123,14 +126,17 @@ class TaskManager:
             finally:
                 await scraper.close()
 
-    def start_download(self, book_id: str, volume_spec: str) -> None:
+    def start_download_queue(self, queue: list[tuple[str, str]]) -> None:
+        """Start downloading one or more (book_id, volume_spec) items sequentially."""
         if self.running:
             raise HTTPException(status_code=409, detail="已有下载任务正在运行")
+        if not queue:
+            raise HTTPException(status_code=400, detail="没有需要下载的分卷")
 
-        # Validate syntax up front
-        volumes = parse_volume_spec(volume_spec)
-        if not volumes:
-            raise HTTPException(status_code=400, detail="请至少指定一个有效卷号，如 1 或 1-3")
+        for b_id, v_spec in queue:
+            vols = parse_volume_spec(v_spec)
+            if not vols:
+                raise HTTPException(status_code=400, detail=f"书号 {b_id} 未指定有效卷号")
 
         self.running = True
         self.paused = False
@@ -138,9 +144,9 @@ class TaskManager:
         self.pause_event.set()
         self.paused_message = None
         self.reports = []
-        self.progress = {"stage": "init", "current": 0, "total": len(volumes), "message": "准备启动..."}
+        self.progress = {"stage": "init", "current": 0, "total": len(queue), "message": "准备启动..."}
         self.logs.clear()
-        self.add_log("info", f"创建下载任务: 书号 {book_id}, 卷号 {volume_spec}")
+        self.add_log("info", f"创建下载队列，共 {len(queue)} 本书")
 
         async def _runner() -> None:
             async with self._scraper_lock:
@@ -152,35 +158,50 @@ class TaskManager:
                     on_pause_for_human=self.pause_for_human,
                 )
                 try:
-                    cat = await scraper.fetch_catalog(book_id)
-                    valid_vols = parse_volume_spec(volume_spec, max_volume=len(cat.volumes))
-                    for vol_idx in valid_vols:
+                    for b_id, v_spec in queue:
                         if self.cancel_event.is_set():
                             break
-                        rep = await scraper.download_volume(
-                            book_id=book_id,
-                            volume_index=vol_idx,
-                            catalog=cat,
-                            cancel_event=self.cancel_event,
-                            pause_event=self.pause_event,
-                        )
-                        self.reports.append(
-                            {
-                                "book_id": rep.book_id,
-                                "book_title": rep.book_title,
-                                "volume_index": rep.volume_index,
-                                "volume_name": rep.volume_name,
-                                "is_complete": rep.is_complete,
-                                "done_chapters": rep.done_chapters,
-                                "total_chapters": rep.total_chapters,
-                                "failed_chapters": rep.failed_chapters,
-                                "done_images": rep.done_images,
-                                "total_images": rep.total_images,
-                                "failed_images": rep.failed_images,
-                                "warnings": rep.warnings,
-                                "epub_path": str(rep.epub_result.epub_path) if rep.epub_result else None,
-                            }
-                        )
+                        cat = await scraper.fetch_catalog(b_id)
+                        # Sync latest volume count if book is on bookshelf
+                        if self.bookshelf.get_book(b_id):
+                            self.bookshelf.upsert_book(
+                                book_id=b_id,
+                                title=cat.title,
+                                author=cat.author,
+                                publisher=cat.publisher,
+                                latest_volume_count=len(cat.volumes),
+                                cover_url=cat.cover_url,
+                            )
+                        valid_vols = parse_volume_spec(v_spec, max_volume=len(cat.volumes))
+                        for vol_idx in valid_vols:
+                            if self.cancel_event.is_set():
+                                break
+                            rep = await scraper.download_volume(
+                                book_id=b_id,
+                                volume_index=vol_idx,
+                                catalog=cat,
+                                cancel_event=self.cancel_event,
+                                pause_event=self.pause_event,
+                            )
+                            if rep.is_complete:
+                                self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
+                            self.reports.append(
+                                {
+                                    "book_id": rep.book_id,
+                                    "book_title": rep.book_title,
+                                    "volume_index": rep.volume_index,
+                                    "volume_name": rep.volume_name,
+                                    "is_complete": rep.is_complete,
+                                    "done_chapters": rep.done_chapters,
+                                    "total_chapters": rep.total_chapters,
+                                    "failed_chapters": rep.failed_chapters,
+                                    "done_images": rep.done_images,
+                                    "total_images": rep.total_images,
+                                    "failed_images": rep.failed_images,
+                                    "warnings": rep.warnings,
+                                    "epub_path": str(rep.epub_result.epub_path) if rep.epub_result else None,
+                                }
+                            )
                     self.add_log("info", "队列任务已结束。")
                 except Exception as e:
                     self.add_log("error", f"任务异常终止: {e}")
@@ -192,6 +213,96 @@ class TaskManager:
                     self.paused_message = None
 
         self.current_task = asyncio.create_task(_runner())
+
+    def start_download(self, book_id: str, volume_spec: str) -> None:
+        self.start_download_queue([(book_id, volume_spec)])
+
+    async def _fetch_cover_thumbnail(self, scraper: BiliNovelScraper, book_id: str, cover_url: str | None) -> None:
+        if not cover_url or self.bookshelf.cover_path(book_id).exists():
+            return
+        try:
+            import httpx
+
+            cookie_str, ua = await scraper.browser.get_cookies_header()
+            headers = {"User-Agent": ua, "Referer": self.config.normalized_origin() + "/"}
+            if cookie_str:
+                headers["Cookie"] = cookie_str
+            async with httpx.AsyncClient(headers=headers, timeout=15.0, follow_redirects=True) as client:
+                resp = await client.get(cover_url)
+                resp.raise_for_status()
+                raw = resp.content
+            final_bytes, _, _, _, _ = validate_and_normalize_image(raw)
+            self.bookshelf.save_cover(book_id, final_bytes)
+        except Exception:
+            pass
+
+    async def add_to_bookshelf(self, book_id: str) -> dict[str, Any]:
+        if self.running:
+            raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再操作书架")
+        async with self._scraper_lock:
+            scraper = BiliNovelScraper(
+                self.config,
+                self.store,
+                on_log=self.add_log,
+                on_pause_for_human=self.pause_for_human,
+            )
+            try:
+                cat = await scraper.fetch_catalog(book_id)
+                await self._fetch_cover_thumbnail(scraper, book_id, cat.cover_url)
+                # Sync any already-done volumes from local cache if present
+                cached_done = [
+                    int(r["volume_index"])
+                    for r in self.store.list_cached_volumes()
+                    if str(r["book_id"]) == str(book_id) and r["status"] == "done"
+                ]
+                return self.bookshelf.upsert_book(
+                    book_id=book_id,
+                    title=cat.title,
+                    author=cat.author,
+                    publisher=cat.publisher,
+                    latest_volume_count=len(cat.volumes),
+                    cover_url=cat.cover_url,
+                    initial_downloaded=cached_done,
+                )
+            finally:
+                await scraper.close()
+
+    async def check_bookshelf_updates(self) -> dict[str, Any]:
+        if self.running:
+            raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再检查更新")
+        books = self.bookshelf.list_books()
+        if not books:
+            return {"checked": 0, "total_new_volumes": 0, "books": []}
+        async with self._scraper_lock:
+            scraper = BiliNovelScraper(
+                self.config,
+                self.store,
+                on_log=self.add_log,
+                on_pause_for_human=self.pause_for_human,
+            )
+            checked = 0
+            try:
+                for b in books:
+                    b_id = b["book_id"]
+                    try:
+                        cat = await scraper.fetch_catalog(b_id)
+                        await self._fetch_cover_thumbnail(scraper, b_id, cat.cover_url)
+                        self.bookshelf.upsert_book(
+                            book_id=b_id,
+                            title=cat.title,
+                            author=cat.author,
+                            publisher=cat.publisher,
+                            latest_volume_count=len(cat.volumes),
+                            cover_url=cat.cover_url,
+                        )
+                        checked += 1
+                    except Exception as e:
+                        self.add_log("warning", f"检查书架《{b.get('title', b_id)}》更新失败: {e}")
+            finally:
+                await scraper.close()
+        updated = self.bookshelf.list_books()
+        total_new = sum(int(x["new_count"]) for x in updated)
+        return {"checked": checked, "total_new_volumes": total_new, "books": updated}
 
     def get_state(self) -> dict[str, Any]:
         return {
@@ -221,6 +332,7 @@ class RepackRequest(BaseModel):
 
 class ConfigUpdate(BaseModel):
     site_origin: str | None = None
+    text_convert: str | None = None
     out_dir: str | None = None
     min_interval_sec: float | None = None
     max_interval_sec: float | None = None
@@ -229,6 +341,14 @@ class ConfigUpdate(BaseModel):
     max_retries: int | None = None
     browser_channel: str | None = None
     headless: bool | None = None
+
+
+class BookshelfAddRequest(BaseModel):
+    book_id: str
+
+
+class BookshelfDownloadNewRequest(BaseModel):
+    book_id: str | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -250,6 +370,8 @@ async def update_config(payload: ConfigUpdate) -> dict[str, Any]:
     if manager.config.max_interval_sec < manager.config.min_interval_sec:
         manager.config.max_interval_sec = manager.config.min_interval_sec
     manager.config.chapter_concurrency = max(1, min(4, int(manager.config.chapter_concurrency)))
+    if manager.config.text_convert not in VALID_CONVERT_MODES:
+        manager.config.text_convert = "none"
     manager.config.ensure_dirs()
     manager.config.save()
     return asdict(manager.config)
@@ -376,6 +498,7 @@ async def api_repack(req: RepackRequest) -> dict[str, Any]:
             req.volume_index,
             Path(manager.config.out_dir),
             allow_incomplete=req.allow_incomplete,
+            text_convert=manager.config.text_convert,
         )
         return {
             "ok": True,
@@ -386,3 +509,58 @@ async def api_repack(req: RepackRequest) -> dict[str, Any]:
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+# --- Independent Bookshelf APIs ---
+@app.get("/api/bookshelf")
+async def api_bookshelf_list() -> list[dict[str, Any]]:
+    return manager.bookshelf.list_books()
+
+
+@app.post("/api/bookshelf/add")
+async def api_bookshelf_add(req: BookshelfAddRequest) -> dict[str, Any]:
+    try:
+        return await manager.add_to_bookshelf(req.book_id.strip())
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/bookshelf/{book_id}")
+async def api_bookshelf_remove(book_id: str) -> dict[str, Any]:
+    return {"ok": manager.bookshelf.remove_book(book_id.strip())}
+
+
+@app.get("/api/bookshelf/cover/{book_id}")
+async def api_bookshelf_cover(book_id: str):
+    cp = manager.bookshelf.cover_path(book_id.strip())
+    if not cp.exists():
+        raise HTTPException(status_code=404, detail="No cover cached")
+    return FileResponse(cp, media_type="image/jpeg")
+
+
+@app.post("/api/bookshelf/check-updates")
+async def api_bookshelf_check_updates() -> dict[str, Any]:
+    try:
+        return await manager.check_bookshelf_updates()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/bookshelf/download-new")
+async def api_bookshelf_download_new(req: BookshelfDownloadNewRequest) -> dict[str, Any]:
+    books = manager.bookshelf.list_books()
+    if req.book_id:
+        books = [b for b in books if str(b["book_id"]) == req.book_id.strip()]
+    queue: list[tuple[str, str]] = []
+    for b in books:
+        missing = b.get("missing_volumes") or []
+        if missing:
+            queue.append((str(b["book_id"]), ",".join(str(v) for v in missing)))
+    if not queue:
+        raise HTTPException(status_code=400, detail="当前没有需要下载的新卷")
+    manager.start_download_queue(queue)
+    return {"ok": True, "books": len(queue)}

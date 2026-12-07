@@ -10,8 +10,44 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from bs4 import BeautifulSoup, NavigableString
+
 from .config import sanitize_filename
 from .storage import ChapterRecord, ImageRecord, StateStore
+from .text_cleaner import HTML_PARSER
+
+VALID_CONVERT_MODES = ("none", "t2s", "tw2sp", "s2t")
+_OPENCC_CACHE: dict[str, object] = {}
+
+
+def _get_converter(mode: str):
+    mode = (mode or "none").strip().lower()
+    if mode == "none" or mode not in VALID_CONVERT_MODES:
+        return None
+    if mode not in _OPENCC_CACHE:
+        from opencc import OpenCC
+
+        _OPENCC_CACHE[mode] = OpenCC(mode)
+    return _OPENCC_CACHE[mode]
+
+
+def _convert_text(text: str, converter) -> str:
+    if converter is None or not text:
+        return text
+    return converter.convert(text)
+
+
+def _convert_html_text_nodes(fragment_html: str, converter) -> str:
+    """Convert only text nodes inside HTML so tags and image href attributes are never modified."""
+    if converter is None or not fragment_html:
+        return fragment_html
+    soup = BeautifulSoup(fragment_html, HTML_PARSER)
+    for node in list(soup.descendants):
+        if isinstance(node, NavigableString) and node.strip():
+            node.replace_with(converter.convert(str(node)))
+    if soup.body:
+        return soup.body.decode_contents()
+    return str(soup)
 
 DEFAULT_CSS = """@charset "utf-8";
 body {
@@ -243,12 +279,15 @@ def build_volume_epub(
     volume_index: int,
     out_dir: Path,
     allow_incomplete: bool = False,
+    text_convert: str = "none",
 ) -> EpubBuildResult:
     """Build a standards-compliant EPUB from verified cached chapters & images, then run verify_epub."""
     book = store.get_book(book_id)
     vol = store.get_volume(book_id, volume_index)
     if not book or not vol:
         raise ValueError(f"未在缓存中找到书籍 {book_id} 第 {volume_index} 卷的元数据")
+
+    converter = _get_converter(text_convert)
 
     chapters: list[ChapterRecord] = store.get_chapters(book_id, volume_index)
     images: list[ImageRecord] = store.get_images(book_id, volume_index)
@@ -341,8 +380,10 @@ def build_volume_epub(
         href = f"Text/{idx:03d}.xhtml"
         manifest_items.append((item_id, href, "application/xhtml+xml"))
         spine_ids.append(item_id)
-        nav_items.append((ch_title, href))
-        text_files.append((href, _wrap_xhtml(ch_title, ch_body)))
+        conv_title = _convert_text(ch_title, converter)
+        conv_body = _convert_html_text_nodes(ch_body, converter)
+        nav_items.append((conv_title, href))
+        text_files.append((href, _wrap_xhtml(conv_title, conv_body)))
 
     # Image manifest entries
     for key in sorted(img_map.keys()):
@@ -350,25 +391,31 @@ def build_volume_epub(
         manifest_items.append((f"img_{key}", f"Images/{fname}", mime))
 
     book_uid = f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'linovelib:{book_id}:{volume_index}')}"
-    full_title = f"{book['title']}-{vol['volume_name']}"
+    conv_book_title = _convert_text(book["title"], converter)
+    conv_vol_name = _convert_text(vol["volume_name"], converter)
+    conv_author = _convert_text(book["author"], converter)
+    conv_publisher = _convert_text(book["publisher"], converter)
+    conv_brief = _convert_text(book["brief"], converter)
+    conv_tags = [_convert_text(t, converter) for t in book["tags"]]
+    full_title = f"{conv_book_title}-{conv_vol_name}"
 
     toc_ncx = _build_toc_ncx(book_uid, full_title, nav_items)
     content_opf = _build_content_opf(
         book_uid=book_uid,
-        book_title=book["title"],
-        volume_name=vol["volume_name"],
+        book_title=conv_book_title,
+        volume_name=conv_vol_name,
         volume_index=volume_index,
-        author=book["author"],
-        publisher=book["publisher"],
-        brief=book["brief"],
-        tags=book["tags"],
+        author=conv_author,
+        publisher=conv_publisher,
+        brief=conv_brief,
+        tags=conv_tags,
         manifest_items=manifest_items,
         spine_ids=spine_ids,
         cover_img_id=cover_img_id,
         has_cover_page=has_cover_page,
     )
 
-    book_dir = out_dir / sanitize_filename(book["title"])
+    book_dir = out_dir / sanitize_filename(conv_book_title)
     book_dir.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_filename(full_title) + ".epub"
     final_path = book_dir / safe_name

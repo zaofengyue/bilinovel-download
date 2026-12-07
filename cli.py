@@ -100,7 +100,14 @@ async def cmd_download(book_id: str, volume_spec: str, config: AppConfig) -> int
 
 def cmd_repack(book_id: str, volume_index: int, allow_incomplete: bool, config: AppConfig) -> int:
     store = StateStore(config.cache_dir)
-    res = build_volume_epub(store, book_id, volume_index, Path(config.out_dir), allow_incomplete=allow_incomplete)
+    res = build_volume_epub(
+        store,
+        book_id,
+        volume_index,
+        Path(config.out_dir),
+        allow_incomplete=allow_incomplete,
+        text_convert=config.text_convert,
+    )
     console.print(
         f"[bold green]重打包成功并通过自检:[/bold green] {res.epub_path} "
         f"({res.chapter_count} 章, {res.image_count} 图)"

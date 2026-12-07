@@ -51,6 +51,7 @@ jobs:
             --add-data "core/rubbish_secret_map.py;core" `
             --collect-data playwright `
             --collect-binaries playwright `
+            --collect-data opencc `
             --collect-submodules uvicorn `
             --hidden-import pystray._win32 `
             --hidden-import pillow_avif `
