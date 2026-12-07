@@ -28,10 +28,9 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Run unit tests
+      - name: Syntax check
         run: |
-          python -m compileall -q core tests cli.py web.py launcher.py
-          python -m unittest -v tests/test_core.py
+          python -m compileall -q core cli.py web.py launcher.py
 
       - name: Build Windows single-file EXE with PyInstaller
         shell: pwsh

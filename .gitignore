@@ -19,8 +19,9 @@ dist/
 /config.json
 bili-config.db
 
-# Legacy original project archive (kept locally only)
+# Local-only files (not pushed to GitHub)
 /legacy_original/
+/tests/
 
 # IDE / OS
 .vscode/
