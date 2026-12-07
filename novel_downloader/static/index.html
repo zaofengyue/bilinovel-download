@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>哔哩轻小说 EPUB 下载器</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #f97316;
+      --accent-hover: #ea580c;
+      --ok: #22c55e;
+      --warn: #eab308;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1020px; margin: 0 auto; padding: 24px 16px 48px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; }
+    h1 { margin: 0; font-size: 22px; }
+    .subtitle { color: var(--muted); font-size: 13px; }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn {
+      background: var(--card); border: 1px solid var(--border); color: var(--text);
+      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 14px;
+    }
+    .tab-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 18px; margin-bottom: 16px;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input[type="text"], input[type="number"], select {
+      background: #0f172a; border: 1px solid var(--border); color: var(--text);
+      padding: 9px 12px; border-radius: 8px; font-size: 14px; outline: none;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    button.primary {
+      background: var(--accent); color: #fff; border: none; padding: 9px 16px;
+      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 14px;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button.secondary {
+      background: #334155; color: var(--text); border: none; padding: 9px 14px;
+      border-radius: 8px; cursor: pointer; font-size: 14px;
+    }
+    button.danger {
+      background: var(--err); color: #fff; border: none; padding: 9px 14px;
+      border-radius: 8px; cursor: pointer; font-size: 14px;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .banner {
+      background: rgba(234, 179, 8, 0.15); border: 1px solid var(--warn);
+      border-radius: 10px; padding: 14px; margin-bottom: 16px; display: none;
+      justify-content: space-between; align-items: center; gap: 12px;
+    }
+    .banner.show { display: flex; }
+    .vol-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 8px; margin-top: 12px; max-height: 280px; overflow-y: auto;
+    }
+    .vol-item {
+      display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
+      cursor: pointer; font-size: 13px;
+    }
+    .vol-item:hover { border-color: var(--accent); }
+    .progress-bar-wrap {
+      height: 10px; background: #0f172a; border-radius: 999px; overflow: hidden; margin: 10px 0;
+    }
+    .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s; }
+    .log-box {
+      background: #020617; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; height: 260px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12.5px;
+    }
+    .log-info { color: #93c5fd; }
+    .log-warning { color: #fde047; }
+    .log-error { color: #fca5a5; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge-done { background: rgba(34,197,94,0.2); color: #86efac; }
+    .badge-inc { background: rgba(234,179,8,0.2); color: #fde047; }
+    .hidden { display: none; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+    .field input, .field select { width: 100%; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>哔哩轻小说 EPUB 下载器</h1>
+      <div class="subtitle">Playwright 持久化抓取 · SQLite 断点续传 · 完整校验后再打包</div>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('download')">下载任务</button>
+      <button class="tab-btn" onclick="switchTab('cache')">本地缓存 / 续传</button>
+      <button class="tab-btn" onclick="switchTab('settings')">设置</button>
+    </div>
+  </header>
+
+  <div id="humanBanner" class="banner">
+    <div id="humanMsg">遇到站点验证，请在弹出的浏览器窗口中手动处理。</div>
+    <button class="primary" onclick="resumeHuman()">我已完成验证，继续下载</button>
+  </div>
+
+  <!-- Tab 1: Download -->
+  <section id="tab-download">
+    <div class="card">
+      <div class="row">
+        <input id="bookId" type="text" placeholder="输入书号，如 2704" style="width: 180px;" />
+        <button class="secondary" id="btnQuery" onclick="queryCatalog()">查询目录</button>
+        <input id="volSpec" type="text" placeholder="卷号，如 1 或 1-3 或 1,3,5" style="flex: 1; min-width: 180px;" />
+        <button class="primary" id="btnStart" onclick="startDownload()">开始下载</button>
+        <button class="danger" id="btnCancel" onclick="cancelTask()" disabled>取消</button>
+      </div>
+
+      <div id="catalogBox" class="hidden" style="margin-top: 16px;">
+        <div class="row" style="justify-content: space-between;">
+          <div>
+            <strong id="catTitle" style="font-size: 16px;"></strong>
+            <span id="catMeta" class="subtitle" style="margin-left: 8px;"></span>
+          </div>
+          <div class="row">
+            <button class="secondary" onclick="selectAllVols(true)">全选</button>
+            <button class="secondary" onclick="selectAllVols(false)">清空</button>
+          </div>
+        </div>
+        <div id="volGrid" class="vol-grid"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <strong id="progText">空闲</strong>
+        <span id="progCount" class="subtitle"></span>
+      </div>
+      <div class="progress-bar-wrap"><div id="progBar" class="progress-bar"></div></div>
+      <div id="logBox" class="log-box"></div>
+      <div id="reportBox" style="margin-top: 12px;"></div>
+    </div>
+  </section>
+
+  <!-- Tab 2: Cache -->
+  <section id="tab-cache" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+        <strong>已缓存分卷（支持断点续传 / 仅重试失败项 / 本地免联网重打包）</strong>
+        <button class="secondary" onclick="loadCache()">刷新</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>书号</th><th>书名</th><th>卷</th><th>章节</th><th>图片</th><th>状态</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="cacheBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab 3: Settings -->
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <div class="form-grid">
+        <div class="field">
+          <label>EPUB 输出目录</label>
+          <input id="cfgOutDir" type="text" />
+        </div>
+        <div class="field">
+          <label>浏览器内核</label>
+          <select id="cfgChannel">
+            <option value="msedge">Microsoft Edge（推荐，免下载内核）</option>
+            <option value="chrome">Google Chrome</option>
+            <option value="chromium">Playwright 内置 Chromium</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>最小请求间隔（秒）</label>
+          <input id="cfgMinInt" type="number" step="0.5" min="0" />
+        </div>
+        <div class="field">
+          <label>最大请求间隔（秒）</label>
+          <input id="cfgMaxInt" type="number" step="0.5" min="0" />
+        </div>
+        <div class="field">
+          <label>插图并发下载数</label>
+          <input id="cfgImgConc" type="number" min="1" max="12" />
+        </div>
+        <div class="field">
+          <label>最大重试次数</label>
+          <input id="cfgRetries" type="number" min="1" max="10" />
+        </div>
+      </div>
+      <div class="row" style="margin-top: 16px;">
+        <button class="primary" onclick="saveConfig()">保存配置</button>
+        <span id="cfgSavedMsg" class="subtitle"></span>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  let currentVols = [];
+
+  function switchTab(name) {
+    document.querySelectorAll('section').forEach(s => s.classList.add('hidden'));
+    document.getElementById('tab-' + name).classList.remove('hidden');
+    document.querySelectorAll('.tab-btn').forEach((b, i) => {
+      b.classList.toggle('active', ['download', 'cache', 'settings'][i] === name);
+    });
+    if (name === 'cache') loadCache();
+    if (name === 'settings') loadConfig();
+  }
+
+  async function queryCatalog() {
+    const bookId = document.getElementById('bookId').value.trim();
+    if (!bookId) return alert('请先输入书号');
+    const btn = document.getElementById('btnQuery');
+    btn.disabled = true;
+    btn.textContent = '查询中...';
+    try {
+      const resp = await fetch('/api/catalog/' + encodeURIComponent(bookId));
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || '查询失败');
+      document.getElementById('catTitle').textContent = data.title;
+      document.getElementById('catMeta').textContent = `${data.author} · ${data.publisher || ''} · 共 ${data.volumes.length} 卷`;
+      currentVols = data.volumes;
+      const grid = document.getElementById('volGrid');
+      grid.innerHTML = '';
+      data.volumes.forEach(v => {
+        const el = document.createElement('label');
+        el.className = 'vol-item';
+        el.innerHTML = `<input type="checkbox" value="${v.volume_index}" onchange="syncVolSpec()" />
+          <span><strong>[${v.volume_index}]</strong> ${escapeHtml(v.volume_name)} <span class="subtitle">(${v.chapter_count}章)</span></span>`;
+        grid.appendChild(el);
+      });
+      document.getElementById('catalogBox').classList.remove('hidden');
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '查询目录';
+    }
+  }
+
+  function syncVolSpec() {
+    const checked = Array.from(document.querySelectorAll('#volGrid input:checked')).map(i => i.value);
+    document.getElementById('volSpec').value = checked.join(',');
+  }
+
+  function selectAllVols(flag) {
+    document.querySelectorAll('#volGrid input[type="checkbox"]').forEach(cb => cb.checked = flag);
+    syncVolSpec();
+  }
+
+  async function startDownload(bookIdOverride, volOverride) {
+    const bookId = bookIdOverride || document.getElementById('bookId').value.trim();
+    const volumes = volOverride || document.getElementById('volSpec').value.trim();
+    if (!bookId || !volumes) return alert('请输入书号和卷号');
+    const resp = await fetch('/api/tasks/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ book_id: String(bookId), volumes: String(volumes) })
+    });
+    const data = await resp.json();
+    if (!resp.ok) return alert(data.detail || '启动失败');
+    switchTab('download');
+    pollState();
+  }
+
+  async function cancelTask() {
+    await fetch('/api/tasks/cancel', { method: 'POST' });
+  }
+
+  async function resumeHuman() {
+    await fetch('/api/tasks/resume-human', { method: 'POST' });
+  }
+
+  async function pollState() {
+    try {
+      const resp = await fetch('/api/tasks/state');
+      const st = await resp.json();
+
+      document.getElementById('btnStart').disabled = st.running;
+      document.getElementById('btnQuery').disabled = st.running;
+      document.getElementById('btnCancel').disabled = !st.running;
+
+      const banner = document.getElementById('humanBanner');
+      if (st.paused_message) {
+        document.getElementById('humanMsg').textContent = st.paused_message;
+        banner.classList.add('show');
+      } else {
+        banner.classList.remove('show');
+      }
+
+      const p = st.progress || {};
+      document.getElementById('progText').textContent = p.message || (st.running ? '运行中...' : '空闲');
+      const pct = p.total > 0 ? Math.round((p.current / p.total) * 100) : 0;
+      document.getElementById('progCount').textContent = p.total ? `${p.current}/${p.total} (${pct}%)` : '';
+      document.getElementById('progBar').style.width = pct + '%';
+
+      const logBox = document.getElementById('logBox');
+      const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
+      logBox.innerHTML = (st.logs || []).map(l =>
+        `<div class="log-${l.level}">[${l.ts}] [${l.level.toUpperCase()}] ${escapeHtml(l.message)}</div>`
+      ).join('');
+      if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+
+      const reportBox = document.getElementById('reportBox');
+      reportBox.innerHTML = (st.reports || []).map(r => {
+        const badge = r.is_complete
+          ? `<span class="badge badge-done">完整并已自检</span>`
+          : `<span class="badge badge-inc">有失败项（未打包）</span>`;
+        const extra = r.epub_path
+          ? `<div class="subtitle">EPUB: ${escapeHtml(r.epub_path)}</div>`
+          : `<div class="subtitle">失败章节: ${r.failed_chapters.length}，失败图片: ${r.failed_images.length} — 可直接再次点击「开始下载」重试失败项</div>`;
+        return `<div style="padding:8px 0;border-top:1px solid var(--border);">
+          <strong>${escapeHtml(r.book_title)} - ${escapeHtml(r.volume_name)}</strong> ${badge}
+          <span class="subtitle" style="margin-left:8px;">章节 ${r.done_chapters}/${r.total_chapters} · 图片 ${r.done_images}/${r.total_images}</span>
+          ${extra}
+        </div>`;
+      }).join('');
+    } catch (e) {}
+  }
+
+  async function loadCache() {
+    const resp = await fetch('/api/cache');
+    const rows = await resp.json();
+    const tbody = document.getElementById('cacheBody');
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="subtitle">暂无本地缓存记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(r => {
+      const cls = r.status === 'done' ? 'badge-done' : 'badge-inc';
+      return `<tr>
+        <td>${escapeHtml(r.book_id)}</td>
+        <td>${escapeHtml(r.book_title || '-')}</td>
+        <td>[${r.volume_index}] ${escapeHtml(r.volume_name)}</td>
+        <td>${r.done_chapters}/${r.total_chapters}</td>
+        <td>${r.done_images}/${r.total_images}</td>
+        <td><span class="badge ${cls}">${escapeHtml(r.status)}</span></td>
+        <td class="row">
+          <button class="secondary" onclick="startDownload('${r.book_id}', '${r.volume_index}')">续传/重试</button>
+          <button class="secondary" onclick="repack('${r.book_id}', ${r.volume_index})">重打包</button>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+
+  async function repack(bookId, volumeIndex) {
+    const resp = await fetch('/api/repack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ book_id: String(bookId), volume_index: volumeIndex, allow_incomplete: false })
+    });
+    const data = await resp.json();
+    if (!resp.ok) return alert(data.detail || '打包失败');
+    alert(`打包成功并通过自检！\n路径: ${data.epub_path}`);
+    loadCache();
+  }
+
+  async function loadConfig() {
+    const resp = await fetch('/api/config');
+    const c = await resp.json();
+    document.getElementById('cfgOutDir').value = c.out_dir;
+    document.getElementById('cfgChannel').value = c.browser_channel;
+    document.getElementById('cfgMinInt').value = c.min_interval_sec;
+    document.getElementById('cfgMaxInt').value = c.max_interval_sec;
+    document.getElementById('cfgImgConc').value = c.image_concurrency;
+    document.getElementById('cfgRetries').value = c.max_retries;
+  }
+
+  async function saveConfig() {
+    const body = {
+      out_dir: document.getElementById('cfgOutDir').value.trim(),
+      browser_channel: document.getElementById('cfgChannel').value,
+      min_interval_sec: parseFloat(document.getElementById('cfgMinInt').value),
+      max_interval_sec: parseFloat(document.getElementById('cfgMaxInt').value),
+      image_concurrency: parseInt(document.getElementById('cfgImgConc').value, 10),
+      max_retries: parseInt(document.getElementById('cfgRetries').value, 10)
+    };
+    const resp = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (resp.ok) {
+      document.getElementById('cfgSavedMsg').textContent = '已保存';
+      setTimeout(() => document.getElementById('cfgSavedMsg').textContent = '', 2000);
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+  }
+
+  setInterval(pollState, 1200);
+  pollState();
+</script>
+</body>
+</html>

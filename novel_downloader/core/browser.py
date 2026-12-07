@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import random
+from dataclasses import dataclass
+from typing import Awaitable, Callable
+
+from .config import AppConfig
+
+SITE_ORIGIN = "https://www.linovelib.com"
+
+# Ad / analytics / heavy non-essential hosts to block for faster, cleaner page loads
+BLOCKED_URL_PATTERNS = (
+    "googlesyndication.com",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "doubleclick.net",
+    "hm.baidu.com",
+    "cnzz.com",
+    "umeng.com",
+)
+
+# Titles or body signatures indicating a rate-limit or human verification page
+VERIFICATION_MARKERS = (
+    "Access denied | www.linovelib.com",
+    "Just a moment...",
+    "Attention Required! | Cloudflare",
+    "Checking if the site connection is secure",
+)
+
+# Single-shot JS executed inside the browser to strip position:absolute decoy <p> tags
+# and return clean #TextContent HTML + pagination/woff2 metadata in one round-trip.
+EXTRACT_CHAPTER_JS = r"""
+() => {
+    const content = document.querySelector('#TextContent');
+    if (!content) {
+        return { found: false, title: document.title, fullHtml: document.documentElement.outerHTML };
+    }
+
+    // Clone so we never mutate the live page unpredictably
+    const clone = content.cloneNode(true);
+    const livePs = content.querySelectorAll('p');
+    const decoyAttrs = new Set();
+
+    for (const p of livePs) {
+        const style = window.getComputedStyle(p);
+        if (style && style.position === 'absolute') {
+            for (const attr of p.attributes) {
+                if (attr.name.startsWith('data-')) {
+                    decoyAttrs.add(`${attr.name}=${attr.value}`);
+                }
+            }
+        }
+    }
+
+    if (decoyAttrs.size > 0) {
+        for (const p of clone.querySelectorAll('p')) {
+            for (const attr of p.attributes) {
+                if (attr.name.startsWith('data-') && decoyAttrs.has(`${attr.name}=${attr.value}`)) {
+                    p.remove();
+                    break;
+                }
+            }
+        }
+    }
+
+    // Extract prev/next navigation links
+    let prevHref = null;
+    let nextHref = null;
+    const navLinks = document.querySelectorAll('.mlfy_page a, #footlink a, .read-page a');
+    for (const a of navLinks) {
+        const txt = (a.textContent || '').trim();
+        const href = a.getAttribute('href');
+        if (!href) continue;
+        if (txt.includes('上一页') || txt.includes('上一章')) {
+            prevHref = prevHref || href;
+        }
+        if (txt.includes('下一页') || txt.includes('下一章')) {
+            nextHref = nextHref || href;
+        }
+    }
+
+    const fullHtml = document.documentElement.outerHTML;
+    const hasWoff2 = fullHtml.includes('woff2');
+
+    return {
+        found: true,
+        title: document.title,
+        textContentHtml: clone.outerHTML,
+        hasWoff2,
+        prevHref,
+        nextHref,
+        pageLinks: Array.from(document.querySelectorAll('a[href]')).map(a => a.getAttribute('href'))
+    };
+}
+"""
+
+
+@dataclass
+class ChapterPageSnapshot:
+    url: str
+    text_content_html: str
+    has_woff2: bool
+    prev_href: str | None
+    next_href: str | None
+    page_links: list[str]
+
+
+class BrowserSession:
+    """
+    Playwright persistent browser manager for BiliNovel.
+    - Uses local Edge/Chrome (or Playwright Chromium) with persistent profile.
+    - Blocks ad/analytics requests for speed and stability.
+    - Pauses cleanly when a human verification / access-restricted page is encountered,
+      waiting for the user to resolve it in the visible browser window.
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        on_log: Callable[[str, str], None] | None = None,
+        on_pause_for_human: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self.config = config
+        self._on_log = on_log
+        self._on_pause_for_human = on_pause_for_human
+        self._pw = None
+        self._context = None
+        self._page = None
+        self._lock = asyncio.Lock()
+
+    def _log(self, level: str, msg: str) -> None:
+        if self._on_log:
+            self._on_log(level, msg)
+
+    async def start(self) -> None:
+        if self._context is not None:
+            return
+        from playwright.async_api import async_playwright
+
+        self.config.ensure_dirs()
+        self._pw = await async_playwright().start()
+
+        launch_kwargs = {
+            "user_data_dir": self.config.user_data_dir,
+            "headless": self.config.headless,
+            "viewport": {"width": 1280, "height": 860},
+            "args": ["--disable-blink-features=AutomationControlled"],
+        }
+        channel = (self.config.browser_channel or "").strip().lower()
+        if channel in ("msedge", "chrome"):
+            launch_kwargs["channel"] = channel
+
+        try:
+            self._context = await self._pw.chromium.launch_persistent_context(**launch_kwargs)
+        except Exception as e:
+            if "channel" in launch_kwargs:
+                self._log("warning", f"启动 {channel} 失败 ({e})，尝试回退到 Playwright 内置 Chromium...")
+                launch_kwargs.pop("channel", None)
+                self._context = await self._pw.chromium.launch_persistent_context(**launch_kwargs)
+            else:
+                raise
+
+        # Set night=1 cookie to match site reading mode
+        await self._context.add_cookies(
+            [{"name": "night", "value": "1", "domain": "www.linovelib.com", "path": "/"}]
+        )
+
+        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+        self._page.set_default_timeout(self.config.page_timeout_ms)
+
+        # Block heavy/unnecessary third-party resources (ads, trackers, media)
+        async def _route_handler(route) -> None:
+            req = route.request
+            url = req.url
+            if any(bad in url for bad in BLOCKED_URL_PATTERNS) or req.resource_type in ("media",):
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await self._context.route("**/*", _route_handler)
+        self._log("info", f"浏览器会话已启动 (channel={channel or 'chromium'}, headless={self.config.headless})")
+
+    async def close(self) -> None:
+        if self._context is not None:
+            try:
+                await self._context.close()
+            except Exception:
+                pass
+            self._context = None
+            self._page = None
+        if self._pw is not None:
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+
+    async def _sleep_interval(self) -> None:
+        lo = max(0.0, float(self.config.min_interval_sec))
+        hi = max(lo, float(self.config.max_interval_sec))
+        if hi > 0:
+            await asyncio.sleep(random.uniform(lo, hi))
+
+    async def _is_blocked_or_challenge(self, html: str, title: str) -> bool:
+        combined = f"{title}\n{html[:4000]}"
+        return any(marker in combined for marker in VERIFICATION_MARKERS)
+
+    async def _handle_human_check(self, url: str) -> None:
+        msg = f"访问 {url} 时遇到站点校验或限流页面。请在打开的浏览器窗口中手动完成验证后继续。"
+        self._log("warning", msg)
+        if self._on_pause_for_human:
+            await self._on_pause_for_human(msg)
+        else:
+            # Fallback if no interactive callback is provided: raise cleanly instead of infinite loop
+            raise RuntimeError(msg)
+
+    async def fetch_html(self, url: str, wait_selector: str | None = None) -> str:
+        """Navigate to URL with retries, timeout, and human-check pause handling."""
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+
+            last_err: Exception | None = None
+            for attempt in range(1, self.config.max_retries + 1):
+                try:
+                    await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    if wait_selector:
+                        try:
+                            await self._page.wait_for_selector(wait_selector, timeout=8000)
+                        except Exception:
+                            pass
+                    title = await self._page.title()
+                    html = await self._page.content()
+                    if await self._is_blocked_or_challenge(html, title):
+                        await self._handle_human_check(url)
+                        continue
+                    await self._sleep_interval()
+                    return html
+                except Exception as e:
+                    last_err = e
+                    backoff = min(15.0, (2 ** (attempt - 1)) + random.uniform(0.5, 1.5))
+                    self._log("warning", f"页面加载失败 (第 {attempt}/{self.config.max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
+                    await asyncio.sleep(backoff)
+
+            raise RuntimeError(f"多次重试后仍无法加载页面 {url}: {last_err}")
+
+    async def fetch_chapter_page(self, url: str) -> ChapterPageSnapshot:
+        """Load a chapter page and extract clean #TextContent in one JS round-trip."""
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+
+            last_err: Exception | None = None
+            for attempt in range(1, self.config.max_retries + 1):
+                try:
+                    await self._page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
+                    # Wait for #TextContent to render (handles dynamic styles/scripts cleanly without blind sleep)
+                    try:
+                        await self._page.wait_for_selector("#TextContent", timeout=10000)
+                    except Exception:
+                        pass
+                    # Brief settle for inline anti-scrape scripts to apply computed styles
+                    await asyncio.sleep(0.4)
+
+                    data = await self._page.evaluate(EXTRACT_CHAPTER_JS)
+                    if not data.get("found"):
+                        title = str(data.get("title") or "")
+                        full_html = str(data.get("fullHtml") or "")
+                        if await self._is_blocked_or_challenge(full_html, title):
+                            await self._handle_human_check(url)
+                            continue
+                        raise ValueError(f"未在页面中找到正文容器 #TextContent (title={title!r})")
+
+                    await self._sleep_interval()
+                    return ChapterPageSnapshot(
+                        url=url,
+                        text_content_html=str(data["textContentHtml"]),
+                        has_woff2=bool(data["hasWoff2"]),
+                        prev_href=data.get("prevHref"),
+                        next_href=data.get("nextHref"),
+                        page_links=[str(x) for x in (data.get("pageLinks") or []) if x],
+                    )
+                except Exception as e:
+                    last_err = e
+                    backoff = min(15.0, (2 ** (attempt - 1)) + random.uniform(0.5, 1.5))
+                    self._log("warning", f"正文页抓取失败 (第 {attempt}/{self.config.max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
+                    await asyncio.sleep(backoff)
+
+            raise RuntimeError(f"多次重试后仍无法抓取正文页 {url}: {last_err}")
+
+    async def get_cookies_header(self) -> tuple[str, str]:
+        """Return (cookie_header, user_agent) from the active browser context for httpx image requests."""
+        await self.start()
+        assert self._context is not None and self._page is not None
+        cookies = await self._context.cookies()
+        cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+        ua = await self._page.evaluate("() => navigator.userAgent")
+        return cookie_str, str(ua)
+
+    async def fetch_binary_via_browser(self, url: str) -> bytes:
+        """Fallback: fetch an image binary inside the browser context if httpx gets 403."""
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            b64: str = await self._page.evaluate(
+                """
+                async (imgUrl) => {
+                    const resp = await fetch(imgUrl, { credentials: 'include' });
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    const buf = await resp.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let binary = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {
+                        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }
+                    return btoa(binary);
+                }
+                """,
+                url,
+            )
+            return base64.b64decode(b64)

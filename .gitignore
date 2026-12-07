@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Build / PyInstaller
+build/
+dist/
+*.spec
+
+# Runtime data & local caches
+out/
+bili-config.db
+novel_downloader/out/
+novel_downloader/cache/
+novel_downloader/browser_profile/
+novel_downloader/config.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

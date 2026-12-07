@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import random
+from pathlib import Path
+from typing import Callable
+
+import httpx
+from PIL import Image
+
+try:
+    import pillow_avif  # noqa: F401  # Enables AVIF decoding in Pillow if installed
+except ImportError:
+    pass
+
+from .browser import BrowserSession, SITE_ORIGIN
+from .config import AppConfig
+from .storage import ImageRecord, StateStore, atomic_write_bytes
+
+# EPUB-safe raster formats; anything else (e.g. AVIF/WEBP/BMP) is converted to high-quality JPEG
+EPUB_NATIVE_FORMATS: dict[str, tuple[str, str]] = {
+    "JPEG": (".jpg", "image/jpeg"),
+    "PNG": (".png", "image/png"),
+    "GIF": (".gif", "image/gif"),
+}
+
+
+def validate_and_normalize_image(raw_bytes: bytes) -> tuple[bytes, str, str, int, int]:
+    """
+    Strictly validate image bytes with Pillow.
+    Returns (final_bytes, file_ext, mime_type, width, height).
+    Converts non-standard formats (like AVIF/WEBP) to JPEG for universal EPUB reader compatibility.
+    """
+    if not raw_bytes or len(raw_bytes) < 32:
+        raise ValueError("图片数据为空或过小")
+
+    # Quick reject HTML error pages pretending to be images
+    head = raw_bytes[:200].lstrip().lower()
+    if head.startswith(b"<!doctype html") or head.startswith(b"<html") or b"<title>" in head:
+        raise ValueError("返回内容为 HTML 错误页而非图片")
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img.verify()
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img.load()  # Ensure full pixel data decodes without truncation
+        width, height = img.size
+        fmt = (img.format or "").upper()
+        if fmt in EPUB_NATIVE_FORMATS:
+            ext, mime = EPUB_NATIVE_FORMATS[fmt]
+            return raw_bytes, ext, mime, width, height
+
+        # Convert WEBP / AVIF / etc. to JPEG
+        rgb = img.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=92, optimize=True)
+        return buf.getvalue(), ".jpg", "image/jpeg", width, height
+
+
+class ImageDownloader:
+    """Async httpx image downloader with Pillow validation, atomic writes, and browser fallback."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        store: StateStore,
+        browser: BrowserSession,
+        on_log: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.browser = browser
+        self._on_log = on_log
+
+    def _log(self, level: str, msg: str) -> None:
+        if self._on_log:
+            self._on_log(level, msg)
+
+    async def download_volume_images(
+        self,
+        book_id: str,
+        volume_index: int,
+        on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[int, int]:
+        """
+        Download and verify all pending/failed images for a volume.
+        Returns (done_count, failed_count).
+        """
+        records = self.store.get_images(book_id, volume_index)
+        total = len(records)
+        if total == 0:
+            if on_progress:
+                on_progress(0, 0)
+            return 0, 0
+
+        # Verify already-done images still exist on disk; otherwise re-queue them
+        todo: list[ImageRecord] = []
+        done_count = 0
+        for rec in records:
+            if rec.status == "done" and rec.local_path and Path(rec.local_path).exists():
+                done_count += 1
+            else:
+                todo.append(rec)
+
+        if on_progress:
+            on_progress(done_count, total)
+        if not todo:
+            return done_count, 0
+
+        cookie_str, ua = await self.browser.get_cookies_header()
+        headers = {
+            "User-Agent": ua,
+            "Referer": SITE_ORIGIN + "/",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        if cookie_str:
+            headers["Cookie"] = cookie_str
+
+        img_dir = self.store.images_dir(book_id, volume_index)
+        sem = asyncio.Semaphore(max(1, int(self.config.image_concurrency)))
+        failed_count = 0
+        progress_lock = asyncio.Lock()
+
+        async with httpx.AsyncClient(
+            headers=headers,
+            timeout=httpx.Timeout(self.config.image_timeout_sec),
+            follow_redirects=True,
+            http2=True,
+        ) as client:
+
+            async def _worker(rec: ImageRecord) -> None:
+                nonlocal done_count, failed_count
+                if cancel_event and cancel_event.is_set():
+                    return
+                async with sem:
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    try:
+                        raw = await self._fetch_with_retries(client, rec.url)
+                        final_bytes, ext, mime, w, h = validate_and_normalize_image(raw)
+                        dest = img_dir / f"{rec.image_key}{ext}"
+                        atomic_write_bytes(dest, final_bytes)
+                        self.store.mark_image_done(book_id, volume_index, rec.image_key, str(dest), mime, w, h)
+                        async with progress_lock:
+                            done_count += 1
+                            if on_progress:
+                                on_progress(done_count, total)
+                    except Exception as e:
+                        self.store.mark_image_failed(book_id, volume_index, rec.image_key, str(e))
+                        self._log("error", f"插图 [{rec.image_key}] 下载/校验失败: {rec.url} -> {e}")
+                        async with progress_lock:
+                            failed_count += 1
+
+            await asyncio.gather(*(_worker(rec) for rec in todo))
+
+        return done_count, failed_count
+
+    async def _fetch_with_retries(self, client: httpx.AsyncClient, url: str) -> bytes:
+        last_err: Exception | None = None
+        for attempt in range(1, self.config.max_retries + 1):
+            try:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                return resp.content
+            except Exception as e:
+                last_err = e
+                backoff = min(10.0, (1.5 ** (attempt - 1)) + random.uniform(0.2, 0.8))
+                await asyncio.sleep(backoff)
+
+        # Fallback: try fetching inside browser context (useful if CDN enforces strict TLS/cookie checks)
+        try:
+            self._log("warning", f"httpx 下载图片失败，尝试浏览器回退拉取: {url}")
+            return await self.browser.fetch_binary_via_browser(url)
+        except Exception as fallback_err:
+            raise RuntimeError(f"httpx 失败 ({last_err}) 且浏览器回退失败 ({fallback_err})")

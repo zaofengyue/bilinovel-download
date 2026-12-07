@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import json
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+
+if getattr(sys, "frozen", False):
+    # Writable directory alongside the packaged .exe
+    BASE_DIR = Path(sys.executable).resolve().parent
+    # Read-only bundled resource directory inside PyInstaller _MEIPASS
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    RESOURCE_DIR = BASE_DIR
+
+DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
+
+
+@dataclass
+class AppConfig:
+    out_dir: str = str(BASE_DIR / "out")
+    cache_dir: str = str(BASE_DIR / "cache")
+    user_data_dir: str = str(BASE_DIR / "browser_profile")
+    # Interval between chapter page loads (seconds)
+    min_interval_sec: float = 2.0
+    max_interval_sec: float = 4.0
+    # Image download concurrency
+    image_concurrency: int = 4
+    # Network timeouts & retries
+    page_timeout_ms: int = 30000
+    image_timeout_sec: float = 20.0
+    max_retries: int = 4
+    # Browser channel: "msedge", "chrome", or "chromium" (bundled)
+    browser_channel: str = "msedge"
+    # Visible browser is strongly recommended so user can handle any human check
+    headless: bool = False
+    # Web server host/port
+    web_host: str = "127.0.0.1"
+    web_port: int = 8765
+
+    def ensure_dirs(self) -> None:
+        Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.cache_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.user_data_dir).mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "AppConfig":
+        cfg_path = path or DEFAULT_CONFIG_PATH
+        if not cfg_path.exists():
+            cfg = cls()
+            cfg.save(cfg_path)
+            return cfg
+        try:
+            raw: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = cls()
+            cfg.save(cfg_path)
+            return cfg
+        valid_fields = {f for f in cls.__dataclass_fields__}
+        filtered = {k: v for k, v in raw.items() if k in valid_fields}
+        cfg = cls(**filtered)
+        return cfg
+
+    def save(self, path: Path | None = None) -> None:
+        cfg_path = path or DEFAULT_CONFIG_PATH
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfg_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(cfg_path)
+
+
+def parse_volume_spec(spec: str, max_volume: int | None = None) -> list[int]:
+    """Parse volume specification like '1', '1-3', '1,3,5', or '1-2,4' into sorted unique 1-based indices."""
+    spec = spec.strip()
+    if not spec:
+        return []
+
+    result: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            pieces = part.split("-")
+            if len(pieces) != 2 or not pieces[0].strip().isdigit() or not pieces[1].strip().isdigit():
+                raise ValueError(f"无效的卷号范围: {part}")
+            start, end = int(pieces[0].strip()), int(pieces[1].strip())
+            if start <= 0 or end < start:
+                raise ValueError(f"卷号范围必须递增且大于 0: {part}")
+            for v in range(start, end + 1):
+                result.add(v)
+        else:
+            if not part.isdigit():
+                raise ValueError(f"无效的卷号: {part}")
+            v = int(part)
+            if v <= 0:
+                raise ValueError(f"卷号必须大于 0: {part}")
+            result.add(v)
+
+    ordered = sorted(result)
+    if max_volume is not None:
+        invalid = [v for v in ordered if v > max_volume]
+        if invalid:
+            raise ValueError(f"卷号超出本书总卷数 ({max_volume}): {invalid}")
+    return ordered
+
+
+def sanitize_filename(name: str) -> str:
+    """Replace Windows-illegal filename characters safely."""
+    illegal = r'<>:"/\|?*'
+    cleaned = "".join("_" if ch in illegal or ord(ch) < 32 else ch for ch in name).strip(" .")
+    return cleaned or "untitled"

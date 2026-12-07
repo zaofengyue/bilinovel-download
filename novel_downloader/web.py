@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+from collections import deque
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from core.config import AppConfig, RESOURCE_DIR, parse_volume_spec
+from core.epub_builder import build_volume_epub
+from core.scraper import BiliNovelScraper
+from core.storage import StateStore
+
+STATIC_DIR = RESOURCE_DIR / "static"
+
+
+class TaskManager:
+    """Single-worker async task manager with live logs, progress, cancel, and human-check pause/resume."""
+
+    def __init__(self) -> None:
+        self.config = AppConfig.load()
+        self.config.ensure_dirs()
+        self.store = StateStore(self.config.cache_dir)
+
+        self.running: bool = False
+        self.current_task: asyncio.Task | None = None
+        self.cancel_event = asyncio.Event()
+        self.human_resume_event = asyncio.Event()
+        self.paused_message: str | None = None
+
+        self.progress: dict[str, Any] = {}
+        self.logs: deque[dict[str, Any]] = deque(maxlen=300)
+        self.reports: list[dict[str, Any]] = []
+        self._scraper_lock = asyncio.Lock()
+
+    def add_log(self, level: str, message: str) -> None:
+        self.logs.append({"ts": time.strftime("%H:%M:%S"), "level": level, "message": message})
+
+    def update_progress(self, payload: dict[str, Any]) -> None:
+        self.progress = payload
+
+    async def pause_for_human(self, message: str) -> None:
+        self.paused_message = message
+        self.human_resume_event.clear()
+        await self.human_resume_event.wait()
+        self.paused_message = None
+
+    def resume_human(self) -> bool:
+        if self.paused_message is None:
+            return False
+        self.human_resume_event.set()
+        return True
+
+    def cancel(self) -> bool:
+        if not self.running:
+            return False
+        self.cancel_event.set()
+        self.human_resume_event.set()
+        self.add_log("warning", "收到取消请求，将在当前步骤结束后停止...")
+        return True
+
+    async def query_catalog(self, book_id: str) -> dict[str, Any]:
+        if self.running:
+            raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再查询目录")
+        async with self._scraper_lock:
+            scraper = BiliNovelScraper(
+                self.config,
+                self.store,
+                on_log=self.add_log,
+                on_pause_for_human=self.pause_for_human,
+            )
+            try:
+                cat = await scraper.fetch_catalog(book_id)
+                return {
+                    "book_id": cat.book_id,
+                    "title": cat.title,
+                    "author": cat.author,
+                    "publisher": cat.publisher,
+                    "brief": cat.brief,
+                    "tags": cat.tags,
+                    "cover_url": cat.cover_url,
+                    "volumes": [
+                        {
+                            "volume_index": v.volume_index,
+                            "volume_name": v.volume_name,
+                            "chapter_count": v.chapter_count,
+                        }
+                        for v in cat.volumes
+                    ],
+                }
+            finally:
+                await scraper.close()
+
+    def start_download(self, book_id: str, volume_spec: str) -> None:
+        if self.running:
+            raise HTTPException(status_code=409, detail="已有下载任务正在运行")
+
+        # Validate syntax up front
+        volumes = parse_volume_spec(volume_spec)
+        if not volumes:
+            raise HTTPException(status_code=400, detail="请至少指定一个有效卷号，如 1 或 1-3")
+
+        self.running = True
+        self.cancel_event.clear()
+        self.paused_message = None
+        self.reports = []
+        self.progress = {"stage": "init", "current": 0, "total": len(volumes), "message": "准备启动..."}
+        self.logs.clear()
+        self.add_log("info", f"创建下载任务: 书号 {book_id}, 卷号 {volume_spec}")
+
+        async def _runner() -> None:
+            async with self._scraper_lock:
+                scraper = BiliNovelScraper(
+                    self.config,
+                    self.store,
+                    on_log=self.add_log,
+                    on_progress=self.update_progress,
+                    on_pause_for_human=self.pause_for_human,
+                )
+                try:
+                    cat = await scraper.fetch_catalog(book_id)
+                    valid_vols = parse_volume_spec(volume_spec, max_volume=len(cat.volumes))
+                    for vol_idx in valid_vols:
+                        if self.cancel_event.is_set():
+                            break
+                        rep = await scraper.download_volume(
+                            book_id=book_id,
+                            volume_index=vol_idx,
+                            catalog=cat,
+                            cancel_event=self.cancel_event,
+                        )
+                        self.reports.append(
+                            {
+                                "book_id": rep.book_id,
+                                "book_title": rep.book_title,
+                                "volume_index": rep.volume_index,
+                                "volume_name": rep.volume_name,
+                                "is_complete": rep.is_complete,
+                                "done_chapters": rep.done_chapters,
+                                "total_chapters": rep.total_chapters,
+                                "failed_chapters": rep.failed_chapters,
+                                "done_images": rep.done_images,
+                                "total_images": rep.total_images,
+                                "failed_images": rep.failed_images,
+                                "warnings": rep.warnings,
+                                "epub_path": str(rep.epub_result.epub_path) if rep.epub_result else None,
+                            }
+                        )
+                    self.add_log("info", "队列任务已结束。")
+                except Exception as e:
+                    self.add_log("error", f"任务异常终止: {e}")
+                finally:
+                    await scraper.close()
+                    self.running = False
+                    self.paused_message = None
+
+        self.current_task = asyncio.create_task(_runner())
+
+    def get_state(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "paused_message": self.paused_message,
+            "progress": self.progress,
+            "logs": list(self.logs),
+            "reports": self.reports,
+        }
+
+
+manager = TaskManager()
+app = FastAPI(title="哔哩轻小说高可靠 EPUB 下载器")
+
+
+class DownloadRequest(BaseModel):
+    book_id: str
+    volumes: str
+
+
+class RepackRequest(BaseModel):
+    book_id: str
+    volume_index: int
+    allow_incomplete: bool = False
+
+
+class ConfigUpdate(BaseModel):
+    out_dir: str | None = None
+    min_interval_sec: float | None = None
+    max_interval_sec: float | None = None
+    image_concurrency: int | None = None
+    max_retries: int | None = None
+    browser_channel: str | None = None
+    headless: bool | None = None
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index() -> str:
+    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/config")
+async def get_config() -> dict[str, Any]:
+    return asdict(manager.config)
+
+
+@app.post("/api/config")
+async def update_config(payload: ConfigUpdate) -> dict[str, Any]:
+    data = payload.model_dump(exclude_none=True)
+    for k, v in data.items():
+        setattr(manager.config, k, v)
+    manager.config.ensure_dirs()
+    manager.config.save()
+    return asdict(manager.config)
+
+
+@app.get("/api/catalog/{book_id}")
+async def api_catalog(book_id: str) -> dict[str, Any]:
+    try:
+        return await manager.query_catalog(book_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/tasks/download")
+async def api_start_download(req: DownloadRequest) -> dict[str, Any]:
+    try:
+        manager.start_download(req.book_id.strip(), req.volumes.strip())
+        return {"ok": True}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/tasks/cancel")
+async def api_cancel() -> dict[str, Any]:
+    return {"ok": manager.cancel()}
+
+
+@app.post("/api/tasks/resume-human")
+async def api_resume_human() -> dict[str, Any]:
+    return {"ok": manager.resume_human()}
+
+
+@app.get("/api/tasks/state")
+async def api_task_state() -> dict[str, Any]:
+    return manager.get_state()
+
+
+@app.get("/api/cache")
+async def api_cache() -> list[dict[str, Any]]:
+    return manager.store.list_cached_volumes()
+
+
+@app.post("/api/repack")
+async def api_repack(req: RepackRequest) -> dict[str, Any]:
+    try:
+        res = build_volume_epub(
+            manager.store,
+            req.book_id,
+            req.volume_index,
+            Path(manager.config.out_dir),
+            allow_incomplete=req.allow_incomplete,
+        )
+        return {
+            "ok": True,
+            "epub_path": str(res.epub_path),
+            "chapter_count": res.chapter_count,
+            "image_count": res.image_count,
+            "verified": res.verified,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))

@@ -1,0 +1,529 @@
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Awaitable, Callable
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
+
+from .browser import BrowserSession, SITE_ORIGIN
+from .config import AppConfig
+from .epub_builder import EpubBuildResult, build_volume_epub
+from .image_downloader import ImageDownloader
+from .storage import ChapterRecord, StateStore, atomic_write_text
+from .text_cleaner import HTML_PARSER, clean_chapter_page_html, normalize_image_url
+
+
+@dataclass
+class VolumeSummary:
+    volume_index: int  # 1-based
+    volume_name: str
+    chapter_count: int
+    chapters: list[tuple[str, str]] = field(default_factory=list)  # (title, url)
+
+
+@dataclass
+class BookCatalog:
+    book_id: str
+    title: str
+    author: str
+    publisher: str
+    brief: str
+    tags: list[str]
+    cover_url: str | None
+    volumes: list[VolumeSummary]
+
+
+@dataclass
+class VolumeDownloadReport:
+    book_id: str
+    book_title: str
+    volume_index: int
+    volume_name: str
+    total_chapters: int
+    done_chapters: int
+    failed_chapters: list[dict[str, str]]
+    total_images: int
+    done_images: int
+    failed_images: list[dict[str, str]]
+    warnings: list[str]
+    epub_result: EpubBuildResult | None = None
+
+    @property
+    def is_complete(self) -> bool:
+        return not self.failed_chapters and not self.failed_images and self.done_chapters == self.total_chapters
+
+
+def _is_broken_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return not u or "javascript" in u or "cid" in u
+
+
+class BiliNovelScraper:
+    """
+    High-reliability BiliNovel scraper & volume download orchestrator.
+    - Separates catalog inspection, chapter scraping, image downloading, and EPUB building.
+    - Persists every chapter/image atomically in SQLite + local cache for 100% resumability.
+    - Only builds EPUB when 100% of chapters & images pass verification (unless force=True).
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        store: StateStore,
+        on_log: Callable[[str, str], None] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        on_pause_for_human: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self._on_log = on_log
+        self._on_progress = on_progress
+        self.browser = BrowserSession(
+            config=config,
+            on_log=on_log,
+            on_pause_for_human=on_pause_for_human,
+        )
+        self.image_downloader = ImageDownloader(
+            config=config,
+            store=store,
+            browser=self.browser,
+            on_log=on_log,
+        )
+
+    def _log(self, level: str, msg: str) -> None:
+        if self._on_log:
+            self._on_log(level, msg)
+
+    def _emit_progress(self, payload: dict) -> None:
+        if self._on_progress:
+            self._on_progress(payload)
+
+    async def close(self) -> None:
+        await self.browser.close()
+
+    async def fetch_catalog(self, book_id: str) -> BookCatalog:
+        book_id = book_id.strip()
+        if not book_id.isdigit():
+            raise ValueError(f"书号必须为纯数字，收到: {book_id!r}")
+
+        main_url = f"{SITE_ORIGIN}/novel/{book_id}.html"
+        cata_url = f"{SITE_ORIGIN}/novel/{book_id}/catalog"
+
+        self._log("info", f"正在获取书籍元数据: {main_url}")
+        main_html = await self.browser.fetch_html(main_url)
+        meta = self._parse_book_metadata(main_html)
+
+        self._log("info", f"正在获取书籍目录: {cata_url}")
+        cata_html = await self.browser.fetch_html(cata_url)
+        volumes = self._parse_catalog(cata_html, meta["title"])
+
+        self.store.upsert_book(
+            book_id=book_id,
+            title=meta["title"],
+            author=meta["author"],
+            publisher=meta["publisher"],
+            brief=meta["brief"],
+            tags=meta["tags"],
+            cover_url=meta["cover_url"],
+        )
+
+        return BookCatalog(
+            book_id=book_id,
+            title=meta["title"],
+            author=meta["author"],
+            publisher=meta["publisher"],
+            brief=meta["brief"],
+            tags=meta["tags"],
+            cover_url=meta["cover_url"],
+            volumes=volumes,
+        )
+
+    def _parse_book_metadata(self, main_html: str) -> dict:
+        soup = BeautifulSoup(main_html, HTML_PARSER)
+
+        title_meta = soup.find("meta", {"property": "og:novel:book_name"})
+        author_meta = soup.find("meta", {"property": "og:novel:author"})
+        if not title_meta or not title_meta.get("content"):
+            raise ValueError("无法解析书名，请检查书号是否正确或页面是否正常加载")
+
+        title = str(title_meta["content"]).strip()
+        author = str(author_meta["content"]).strip() if author_meta and author_meta.get("content") else "未知作者"
+
+        brief = ""
+        brief_div = soup.find("div", class_="book-dec")
+        if brief_div:
+            for inner_div in brief_div.find_all("div"):
+                inner_div.decompose()
+            p = brief_div.find("p")
+            brief = p.get_text("\n", strip=True) if p else brief_div.get_text("\n", strip=True)
+
+        publisher = ""
+        tags: list[str] = []
+        book_meta = soup.find("div", class_="book-label")
+        if book_meta:
+            pub_a = book_meta.find("a", class_="label")
+            if pub_a:
+                publisher = pub_a.get_text(strip=True)
+            span_tag = book_meta.find("span")
+            if span_tag:
+                tags = [a.get_text(strip=True) for a in span_tag.find_all("a") if a.get_text(strip=True)]
+
+        cover_url = None
+        cover_div = soup.find("div", class_="book-img")
+        if cover_div:
+            img = cover_div.find("img")
+            if img:
+                raw_src = img.get("data-src") or img.get("src") or ""
+                normalized = normalize_image_url(str(raw_src))
+                if normalized and not _is_broken_url(normalized):
+                    cover_url = normalized
+
+        return {
+            "title": title,
+            "author": author,
+            "publisher": publisher,
+            "brief": brief,
+            "tags": tags,
+            "cover_url": cover_url,
+        }
+
+    def _parse_catalog(self, cata_html: str, book_title: str) -> list[VolumeSummary]:
+        soup = BeautifulSoup(cata_html, HTML_PARSER)
+        vol_divs = soup.find_all("div", class_="volume")
+        volumes: list[VolumeSummary] = []
+
+        for idx, vol_div in enumerate(vol_divs, start=1):
+            h2 = vol_div.find("h2", class_="v-line")
+            raw_vol_name = h2.get_text(strip=True) if h2 else f"第{idx}卷"
+            vol_name = raw_vol_name.replace(book_title + " ", "").strip() or raw_vol_name
+
+            chapters: list[tuple[str, str]] = []
+            for li in vol_div.find_all("li", class_="col-4"):
+                a = li.find("a")
+                if not a:
+                    continue
+                chap_title = li.get_text(strip=True)
+                href = str(a.get("href") or "").strip()
+                chap_url = href if href.startswith("javascript") else urljoin(SITE_ORIGIN, href)
+                chapters.append((chap_title, chap_url))
+
+            volumes.append(
+                VolumeSummary(
+                    volume_index=idx,
+                    volume_name=vol_name,
+                    chapter_count=len(chapters),
+                    chapters=chapters,
+                )
+            )
+        return volumes
+
+    async def download_volume(
+        self,
+        book_id: str,
+        volume_index: int,
+        catalog: BookCatalog | None = None,
+        color_chapter_title: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> VolumeDownloadReport:
+        """
+        Download a single volume with full resumability, link repair, strict verification, and EPUB build.
+        """
+        if catalog is None:
+            catalog = await self.fetch_catalog(book_id)
+
+        if volume_index < 1 or volume_index > len(catalog.volumes):
+            raise ValueError(f"卷号 {volume_index} 超出范围 (1..{len(catalog.volumes)})")
+
+        vol = catalog.volumes[volume_index - 1]
+        chap_titles = [c[0] for c in vol.chapters]
+        chap_urls = [c[1] for c in vol.chapters]
+
+        # Determine illustration/color chapter title
+        if color_chapter_title is None:
+            if "插图" in chap_titles:
+                color_chapter_title = "插图"
+            else:
+                # Auto-detect common illustration chapter names
+                matched = next((t for t in chap_titles if "插图" in t or "彩页" in t), "")
+                color_chapter_title = matched
+
+        self.store.upsert_volume(
+            book_id=book_id,
+            volume_index=volume_index,
+            volume_name=vol.volume_name,
+            color_chapter_title=color_chapter_title,
+            status="downloading",
+        )
+
+        # Register chapters in SQLite (preserving already-done chapters)
+        for idx, (t, u) in enumerate(zip(chap_titles, chap_urls)):
+            self.store.ensure_chapter(book_id, volume_index, idx, t, u)
+
+        # Repair broken chapter URLs before scraping
+        forward_repair_indices = await self._repair_chapter_urls(book_id, volume_index, chap_titles, chap_urls)
+
+        # If there is no color chapter, fall back to book's main page cover as image 000
+        if not color_chapter_title and catalog.cover_url:
+            self.store.register_image(book_id, volume_index, catalog.cover_url, preferred_key="000")
+            self._log("info", "本卷无插图页，已使用书籍主页封面作为本卷封面 (000)")
+
+        chapters_dir = self.store.chapters_dir(book_id, volume_index)
+        records = self.store.get_chapters(book_id, volume_index)
+        total_chaps = len(records)
+        all_warnings: list[str] = []
+
+        self._log("info", f"开始抓取《{catalog.title} - {vol.volume_name}》，共 {total_chaps} 章")
+
+        for idx, rec in enumerate(records):
+            if cancel_event and cancel_event.is_set():
+                self._log("warning", "任务已取消")
+                break
+
+            # Resume check: skip already completed chapters whose file still exists
+            if rec.status == "done" and rec.content_path and Path(rec.content_path).exists():
+                self._log("info", f"[跳过已缓存] ({idx + 1}/{total_chaps}) {rec.title}")
+                all_warnings.extend(rec.warnings)
+                self._emit_progress(
+                    {
+                        "stage": "chapters",
+                        "book_id": book_id,
+                        "volume_index": volume_index,
+                        "current": idx + 1,
+                        "total": total_chaps,
+                        "message": f"跳过已缓存: {rec.title}",
+                    }
+                )
+                continue
+
+            current_url = chap_urls[idx]
+            need_next_chap_url = idx in forward_repair_indices
+            is_color_chap = bool(color_chapter_title and rec.title == color_chapter_title)
+
+            self._emit_progress(
+                {
+                    "stage": "chapters",
+                    "book_id": book_id,
+                    "volume_index": volume_index,
+                    "current": idx + 1,
+                    "total": total_chaps,
+                    "message": f"正在下载: {rec.title}",
+                }
+            )
+
+            try:
+                if _is_broken_url(current_url):
+                    raise ValueError(f"章节链接无效且自动修复失败: {current_url!r}")
+
+                chap_html, page_count, chap_warnings, next_chap_url = await self._scrape_single_chapter(
+                    book_id=book_id,
+                    volume_index=volume_index,
+                    title=rec.title,
+                    start_url=current_url,
+                    is_color_chap=is_color_chap,
+                    need_next_chap_url=need_next_chap_url,
+                )
+
+                dest_path = chapters_dir / f"{idx:03d}.html"
+                atomic_write_text(dest_path, chap_html)
+                self.store.mark_chapter_done(book_id, volume_index, idx, str(dest_path), page_count, chap_warnings)
+                all_warnings.extend(chap_warnings)
+
+                if need_next_chap_url and next_chap_url and idx + 1 < total_chaps:
+                    chap_urls[idx + 1] = next_chap_url
+                    self.store.ensure_chapter(book_id, volume_index, idx + 1, chap_titles[idx + 1], next_chap_url)
+                    self._log("info", f"已正向修复下一章链接: {chap_titles[idx + 1]} -> {next_chap_url}")
+
+            except Exception as e:
+                self.store.mark_chapter_failed(book_id, volume_index, idx, str(e))
+                self._log("error", f"章节下载失败 ({idx + 1}/{total_chaps}) {rec.title}: {e}")
+
+        # Download & verify all registered images
+        if not (cancel_event and cancel_event.is_set()):
+            self._log("info", "开始下载并校验本卷插图...")
+
+            def _img_prog(done: int, total: int) -> None:
+                self._emit_progress(
+                    {
+                        "stage": "images",
+                        "book_id": book_id,
+                        "volume_index": volume_index,
+                        "current": done,
+                        "total": total,
+                        "message": f"插图下载校验 {done}/{total}",
+                    }
+                )
+
+            await self.image_downloader.download_volume_images(
+                book_id=book_id,
+                volume_index=volume_index,
+                on_progress=_img_prog,
+                cancel_event=cancel_event,
+            )
+
+        # Build completion report
+        report = self._build_report(book_id, catalog.title, volume_index, vol.volume_name, all_warnings)
+
+        if report.is_complete and not (cancel_event and cancel_event.is_set()):
+            self._log("info", "所有章节与插图均已校验通过，开始构建 EPUB...")
+            self._emit_progress(
+                {
+                    "stage": "packing",
+                    "book_id": book_id,
+                    "volume_index": volume_index,
+                    "current": 1,
+                    "total": 1,
+                    "message": "正在打包并自检 EPUB...",
+                }
+            )
+            epub_result = build_volume_epub(self.store, book_id, volume_index, Path(self.config.out_dir))
+            report.epub_result = epub_result
+            self.store.upsert_volume(
+                book_id=book_id,
+                volume_index=volume_index,
+                volume_name=vol.volume_name,
+                status="done",
+                epub_path=str(epub_result.epub_path),
+            )
+            self._log(
+                "info",
+                f"EPUB 生成并通过自检: {epub_result.epub_path} ({epub_result.chapter_count} 章, {epub_result.image_count} 图)",
+            )
+        else:
+            self.store.upsert_volume(
+                book_id=book_id,
+                volume_index=volume_index,
+                volume_name=vol.volume_name,
+                status="incomplete",
+            )
+            self._log(
+                "warning",
+                f"本卷未全部成功（失败章节: {len(report.failed_chapters)}, 失败图片: {len(report.failed_images)}），"
+                "暂不打包残缺 EPUB，请使用「重试失败项」继续。",
+            )
+
+        return report
+
+    async def _repair_chapter_urls(
+        self, book_id: str, volume_index: int, chap_titles: list[str], chap_urls: list[str]
+    ) -> set[int]:
+        """Attempt backward repair for broken chapter URLs; return indices needing forward repair."""
+        forward_needed: set[int] = set()
+        n = len(chap_urls)
+
+        async def _try_backward(i: int) -> bool:
+            if i >= n - 1:
+                return False
+            if _is_broken_url(chap_urls[i + 1]):
+                if not await _try_backward(i + 1):
+                    return False
+            snap = await self.browser.fetch_chapter_page(chap_urls[i + 1])
+            if snap.prev_href and not _is_broken_url(snap.prev_href):
+                fixed = urljoin(SITE_ORIGIN, snap.prev_href)
+                chap_urls[i] = fixed
+                self.store.ensure_chapter(book_id, volume_index, i, chap_titles[i], fixed)
+                self._log("info", f"反向修复章节链接成功: {chap_titles[i]} -> {fixed}")
+                return True
+            return False
+
+        for i in range(n):
+            if _is_broken_url(chap_urls[i]):
+                self._log("warning", f"检测到失效链接: [{i + 1}] {chap_titles[i]}，尝试自动修复...")
+                ok = await _try_backward(i)
+                if not ok and i > 0:
+                    forward_needed.add(i - 1)
+        return forward_needed
+
+    async def _scrape_single_chapter(
+        self,
+        book_id: str,
+        volume_index: int,
+        title: str,
+        start_url: str,
+        is_color_chap: bool,
+        need_next_chap_url: bool,
+    ) -> tuple[str, int, list[str], str | None]:
+        """Scrape all paginated sub-pages of one chapter."""
+        pages_html: list[str] = []
+        warnings: list[str] = []
+        page_no = 1
+        current_url = start_url
+        next_chap_url: str | None = None
+        first_image_seen = False
+
+        def _reg_img(url: str) -> str:
+            nonlocal first_image_seen
+            if is_color_chap and not first_image_seen:
+                first_image_seen = True
+                return self.store.register_image(book_id, volume_index, url, preferred_key="000")
+            return self.store.register_image(book_id, volume_index, url)
+
+        while True:
+            self._log("info", f"  抓取 {title} - 第 {page_no} 页")
+            snap = await self.browser.fetch_chapter_page(current_url)
+            cleaned = clean_chapter_page_html(
+                text_content_html=snap.text_content_html,
+                has_woff2=snap.has_woff2,
+                register_image=_reg_img,
+                is_cover_first_image=is_color_chap,
+            )
+            pages_html.append(cleaned.paragraphs_html)
+            for w in cleaned.warnings:
+                warnings.append(f"{title} 第{page_no}页: {w}")
+
+            # Check if next paginated page (e.g. xxx_2.html) exists in page links
+            expected_next_path = re.sub(r"\.html$", f"_{page_no + 1}.html", start_url.replace(SITE_ORIGIN, ""))
+            if any(expected_next_path in link for link in snap.page_links):
+                page_no += 1
+                current_url = urljoin(SITE_ORIGIN, expected_next_path)
+            else:
+                if need_next_chap_url and snap.next_href and not _is_broken_url(snap.next_href):
+                    next_chap_url = urljoin(SITE_ORIGIN, snap.next_href)
+                break
+
+        combined = "\n".join(p for p in pages_html if p)
+        if not combined.strip():
+            raise ValueError("章节所有分页清洗后内容均为空")
+
+        return combined, page_no, warnings, next_chap_url
+
+    def _build_report(
+        self,
+        book_id: str,
+        book_title: str,
+        volume_index: int,
+        volume_name: str,
+        warnings: list[str],
+    ) -> VolumeDownloadReport:
+        chapters: list[ChapterRecord] = self.store.get_chapters(book_id, volume_index)
+        images = self.store.get_images(book_id, volume_index)
+
+        done_chaps = sum(1 for c in chapters if c.status == "done")
+        failed_chaps = [
+            {"index": str(c.chapter_index + 1), "title": c.title, "error": c.error or "未完成"}
+            for c in chapters
+            if c.status != "done"
+        ]
+        done_imgs = sum(1 for i in images if i.status == "done")
+        failed_imgs = [
+            {"key": i.image_key, "url": i.url, "error": i.error or "未完成"}
+            for i in images
+            if i.status != "done"
+        ]
+
+        return VolumeDownloadReport(
+            book_id=book_id,
+            book_title=book_title,
+            volume_index=volume_index,
+            volume_name=volume_name,
+            total_chapters=len(chapters),
+            done_chapters=done_chaps,
+            failed_chapters=failed_chaps,
+            total_images=len(images),
+            done_images=done_imgs,
+            failed_images=failed_imgs,
+            warnings=warnings,
+        )
