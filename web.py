@@ -650,6 +650,17 @@ async def api_repack(req: RepackRequest) -> dict[str, Any]:
             allow_incomplete=req.allow_incomplete,
             text_convert=manager.config.text_convert,
         )
+        if not req.allow_incomplete and res.verified:
+            vol = manager.store.get_volume(req.book_id, req.volume_index)
+            if vol:
+                manager.store.upsert_volume(
+                    book_id=req.book_id,
+                    volume_index=req.volume_index,
+                    volume_name=vol["volume_name"],
+                    status="done",
+                    epub_path=str(res.epub_path),
+                )
+            manager.bookshelf.mark_volume_downloaded(req.book_id, req.volume_index)
         return {
             "ok": True,
             "epub_path": str(res.epub_path),

@@ -110,6 +110,17 @@ def cmd_repack(book_id: str, volume_index: int, allow_incomplete: bool, config: 
         allow_incomplete=allow_incomplete,
         text_convert=config.text_convert,
     )
+    if not allow_incomplete and res.verified:
+        vol = store.get_volume(book_id, volume_index)
+        if vol:
+            store.upsert_volume(
+                book_id=book_id,
+                volume_index=volume_index,
+                volume_name=vol["volume_name"],
+                status="done",
+                epub_path=str(res.epub_path),
+            )
+        BookshelfStore(BASE_DIR).mark_volume_downloaded(book_id, volume_index)
     console.print(
         f"[bold green]重打包成功并通过自检:[/bold green] {res.epub_path} "
         f"({res.chapter_count} 章, {res.image_count} 图)"
