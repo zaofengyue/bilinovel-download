@@ -126,10 +126,24 @@ class ImageDownloader:
         progress_lock = asyncio.Lock()
         rate_limit_until = 0.0
 
+        async def _cancellable_sleep(seconds: float) -> None:
+            end = time.monotonic() + max(0.0, seconds)
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    return
+                rem = end - time.monotonic()
+                if rem <= 0:
+                    return
+                await asyncio.sleep(min(0.5, rem))
+
         async def _wait_rate_limit() -> None:
-            now = time.monotonic()
-            if rate_limit_until > now:
-                await asyncio.sleep(rate_limit_until - now)
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    return
+                rem = rate_limit_until - time.monotonic()
+                if rem <= 0:
+                    return
+                await asyncio.sleep(min(0.5, rem))
 
         def _trigger_429_cooldown(retry_after: str | None, attempt: int) -> float:
             nonlocal rate_limit_until
@@ -213,7 +227,7 @@ class ImageDownloader:
                 "warning",
                 f"有 {len(failed_items)} 张插图下载失败，等待 {cooldown:.0f}s 避开图床限流后自动进行第 {recovery_round} 轮单并发补救...",
             )
-            await asyncio.sleep(cooldown)
+            await _cancellable_sleep(cooldown)
             if pause_event is not None:
                 await pause_event.wait()
             if cancel_event and cancel_event.is_set():

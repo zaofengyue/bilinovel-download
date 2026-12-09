@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup, Comment
+from bs4 import BeautifulSoup, Comment, NavigableString
 
 try:
     import lxml  # noqa: F401
@@ -169,18 +169,17 @@ def clean_chapter_page_html(
             wrapper.append(placeholder)
             img.replace_with(wrapper)
 
-    # Restore woff2 obfuscated paragraphs if present
+    # Restore woff2 obfuscated paragraphs if present (text nodes only, preserving <br/> and <img>)
     if has_woff2:
         p_tags = container.find_all("p")
-        # Check last several non-empty paragraphs for PUA characters (BiliNovel typically obfuscates the last <p>)
         for p in reversed(p_tags[-10:]):
-            txt = p.get_text()
-            if not txt.strip():
-                continue
-            if any(0xE000 <= ord(c) <= 0xF8FF for c in txt):
-                restored, p_warnings = restore_woff2_paragraph(txt)
-                p.string = restored
-                warnings.extend(p_warnings)
+            for node in list(p.descendants):
+                if type(node) is NavigableString:
+                    txt = str(node)
+                    if any(0xE000 <= ord(c) <= 0xF8FF for c in txt):
+                        restored, p_warnings = restore_woff2_paragraph(txt)
+                        node.replace_with(restored)
+                        warnings.extend(p_warnings)
 
     # Serialize inner HTML
     inner_html = container.decode_contents()

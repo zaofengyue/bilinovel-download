@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -539,8 +539,8 @@ class BiliNovelScraper:
             for w in cleaned.warnings:
                 warnings.append(f"{title} 第{page_no}页: {w}")
 
-            # Check if next paginated page (e.g. xxx_2.html) exists in page links
-            expected_next_path = re.sub(r"\.html$", f"_{page_no + 1}.html", start_url.replace(self.origin, ""))
+            # Check if next paginated page (e.g. xxx_2.html) exists in page links (domain-independent)
+            expected_next_path = re.sub(r"\.html$", f"_{page_no + 1}.html", urlparse(start_url).path)
             if any(expected_next_path in link for link in snap.page_links):
                 page_no += 1
                 current_url = urljoin(self.origin, expected_next_path)
