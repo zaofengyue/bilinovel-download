@@ -297,11 +297,24 @@ class TaskManager:
                         continue
 
                     self.add_log("info", "队列任务已全部结束。")
-                    if not self.cancel_event.is_set() and self.reports:
+                    if self.cancel_event.is_set():
+                        self.progress = {"stage": "done", "current": 0, "total": 0, "message": "已取消"}
+                    elif self.reports:
                         ok_cnt = sum(1 for r in self.reports if r["is_complete"])
                         fail_cnt = len(self.reports) - ok_cnt
+                        if fail_cnt == 0:
+                            self.progress = {"stage": "done", "current": 1, "total": 1, "message": "全部下载完成"}
+                        else:
+                            self.progress = {
+                                "stage": "done",
+                                "current": ok_cnt,
+                                "total": len(self.reports),
+                                "message": f"下载结束（{fail_cnt} 卷有失败项）",
+                            }
                         summary = f"成功打包 {ok_cnt} 卷" + (f"，{fail_cnt} 卷有失败项" if fail_cnt else "，全部校验通过！")
                         self._notify("哔哩轻小说下载完成", summary)
+                    else:
+                        self.progress = {"stage": "done", "current": 0, "total": 0, "message": "队列已结束"}
                     break
             finally:
                 self.running = False

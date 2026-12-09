@@ -290,6 +290,7 @@
           <div class="row">
             <button class="secondary" id="btnAddCurrentShelf" onclick="addCurrentBookToShelf()">+ 加入书架</button>
             <button class="secondary" onclick="selectAllVols(true)">全选</button>
+            <button class="secondary" onclick="selectUndownloadedVols()">仅选未下</button>
             <button class="secondary" onclick="selectAllVols(false)">清空</button>
           </div>
         </div>
@@ -428,6 +429,8 @@
   let isQuerying = false;
   let prevRunning = false;
   let prevReportCount = 0;
+  let initialPollDone = false;
+  let dismissedReportCount = 0;
   const PRESET_ORIGINS = [
     'https://www.linovelib.com',
     'https://www.bilinovel.com',
@@ -465,10 +468,11 @@
       data.volumes.forEach(v => {
         const el = document.createElement('label');
         el.className = 'vol-item';
-        const doneBadge = doneSet.has(v.volume_index)
+        const isDone = doneSet.has(v.volume_index);
+        const doneBadge = isDone
           ? ' <span class="badge badge-done" style="font-size:11px;padding:1px 6px;">已下</span>'
           : '';
-        el.innerHTML = `<input type="checkbox" value="${v.volume_index}" onchange="syncVolSpec()" />
+        el.innerHTML = `<input type="checkbox" value="${v.volume_index}" data-done="${isDone ? '1' : '0'}" onchange="syncVolSpec()" />
           <span><strong>[${v.volume_index}]</strong> ${escapeHtml(v.volume_name)} <span class="subtitle">(${v.chapter_count}章)</span>${doneBadge}</span>`;
         grid.appendChild(el);
       });
@@ -489,6 +493,13 @@
 
   function selectAllVols(flag) {
     document.querySelectorAll('#volGrid input[type="checkbox"]').forEach(cb => cb.checked = flag);
+    syncVolSpec();
+  }
+
+  function selectUndownloadedVols() {
+    document.querySelectorAll('#volGrid input[type="checkbox"]').forEach(cb => {
+      cb.checked = cb.dataset.done !== '1';
+    });
     syncVolSpec();
   }
 
@@ -634,7 +645,19 @@
 
       const reportBox = document.getElementById('reportBox');
       const reports = st.reports || [];
-      reportBox.innerHTML = reports.map(r => {
+      // On fresh page load / F5 while idle, hide previously finished bottom report summaries
+      if (!initialPollDone) {
+        initialPollDone = true;
+        if (!st.running) {
+          dismissedReportCount = reports.length;
+        }
+      } else if (st.running && !prevRunning) {
+        dismissedReportCount = 0;
+      } else if (reports.length < dismissedReportCount) {
+        dismissedReportCount = 0;
+      }
+      const visibleReports = reports.slice(dismissedReportCount);
+      reportBox.innerHTML = visibleReports.map(r => {
         const badge = r.is_complete
           ? `<span class="badge badge-done">完整并已自检</span>`
           : `<span class="badge badge-inc">有失败项（未打包）</span>`;
