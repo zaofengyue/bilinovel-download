@@ -4,6 +4,7 @@ import asyncio
 import io
 import random
 import re
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -123,6 +124,24 @@ class ImageDownloader:
 
         img_dir = self.store.images_dir(book_id, volume_index)
         progress_lock = asyncio.Lock()
+        rate_limit_until = 0.0
+
+        async def _wait_rate_limit() -> None:
+            now = time.monotonic()
+            if rate_limit_until > now:
+                await asyncio.sleep(rate_limit_until - now)
+
+        def _trigger_429_cooldown(retry_after: str | None, attempt: int) -> float:
+            nonlocal rate_limit_until
+            delay = 0.0
+            if retry_after and retry_after.strip().isdigit():
+                delay = min(30.0, max(5.0, float(retry_after.strip())))
+            if delay <= 0:
+                delay = min(25.0, 6.0 + attempt * 3.0 + random.uniform(0.5, 2.0))
+            target = time.monotonic() + delay
+            if target > rate_limit_until:
+                rate_limit_until = target
+            return delay
 
         async def _run_pass(
             items: list[ImageRecord],
@@ -155,11 +174,16 @@ class ImageDownloader:
                             await pause_event.wait()
                         if cancel_event and cancel_event.is_set():
                             return
-                        # Slight jitter avoids burst 429 / connection resets on image CDN
-                        await asyncio.sleep(random.uniform(0.15, 0.45))
+                        await _wait_rate_limit()
+                        # Gentle stagger avoids triggering readpai.com 429 burst limits
+                        await asyncio.sleep(random.uniform(0.3, 0.7))
                         try:
                             final_bytes, ext, mime, w, h = await self._fetch_and_validate_with_retries(
-                                client, rec.url, prefer_browser_first=prefer_browser_first
+                                client,
+                                rec.url,
+                                prefer_browser_first=prefer_browser_first,
+                                wait_rate_limit=_wait_rate_limit,
+                                on_429=_trigger_429_cooldown,
                             )
                             dest = img_dir / f"{rec.image_key}{ext}"
                             atomic_write_bytes(dest, final_bytes)
@@ -180,14 +204,14 @@ class ImageDownloader:
         # Round 1: normal concurrent pass
         failed_items = await _run_pass(todo, concurrency=max(1, int(self.config.image_concurrency)))
 
-        # Automatic calm recovery rounds (serial, with cooldown + browser network fallback)
+        # Automatic calm recovery rounds (serial, with longer 429 cooldown + browser network fallback)
         for recovery_round in range(1, 3):
             if not failed_items or (cancel_event and cancel_event.is_set()):
                 break
-            cooldown = 3.5 * recovery_round
+            cooldown = 8.0 * recovery_round
             self._log(
                 "warning",
-                f"有 {len(failed_items)} 张插图下载失败，等待 {cooldown:.1f}s 后自动进行第 {recovery_round} 轮单并发补救重试...",
+                f"有 {len(failed_items)} 张插图下载失败，等待 {cooldown:.0f}s 避开图床限流后自动进行第 {recovery_round} 轮单并发补救...",
             )
             await asyncio.sleep(cooldown)
             if pause_event is not None:
@@ -219,8 +243,10 @@ class ImageDownloader:
         client: httpx.AsyncClient,
         url: str,
         prefer_browser_first: bool = False,
+        wait_rate_limit: Callable[[], object] | None = None,
+        on_429: Callable[[str | None, int], float] | None = None,
     ) -> tuple[bytes, str, str, int, int]:
-        """Fetch AND strictly validate image inside the retry loop so truncated/corrupt images are retried."""
+        """Fetch AND strictly validate image inside the retry loop with shared 429 cooldown handling."""
         candidate_urls = self._candidate_urls(url)
         last_err: Exception | None = None
 
@@ -228,11 +254,13 @@ class ImageDownloader:
             nonlocal last_err
             for target_url in candidate_urls:
                 try:
+                    if wait_rate_limit:
+                        await wait_rate_limit()
                     raw = await self.browser.fetch_binary_via_browser(target_url)
                     return validate_and_normalize_image(raw)
                 except Exception as e:
                     last_err = e
-                    await asyncio.sleep(random.uniform(0.5, 1.2))
+                    await asyncio.sleep(random.uniform(1.0, 2.0))
             raise RuntimeError(f"浏览器网络栈拉取失败: {last_err}")
 
         if prefer_browser_first:
@@ -244,12 +272,23 @@ class ImageDownloader:
         for target_url in candidate_urls:
             for attempt in range(1, self.config.max_retries + 1):
                 try:
+                    if wait_rate_limit:
+                        await wait_rate_limit()
                     resp = await client.get(target_url)
+                    if resp.status_code == 429:
+                        delay = on_429(resp.headers.get("Retry-After"), attempt) if on_429 else (6.0 + attempt * 3.0)
+                        self._log("warning", f"图床返回 429 限流，所有插图下载暂停冷却 {delay:.1f}s 后重试...")
+                        last_err = httpx.HTTPStatusError("429 Too Many Requests", request=resp.request, response=resp)
+                        if wait_rate_limit:
+                            await wait_rate_limit()
+                        else:
+                            await asyncio.sleep(delay)
+                        continue
                     resp.raise_for_status()
                     return validate_and_normalize_image(resp.content)
                 except Exception as e:
                     last_err = e
-                    backoff = min(10.0, (1.5 ** (attempt - 1)) + random.uniform(0.3, 0.9))
+                    backoff = min(12.0, (1.8 ** (attempt - 1)) + random.uniform(0.5, 1.2))
                     await asyncio.sleep(backoff)
 
         # Fallback: fetch via Playwright's APIRequestContext (shares cookies, no CORS block)

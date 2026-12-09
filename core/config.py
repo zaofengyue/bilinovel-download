@@ -50,8 +50,8 @@ class AppConfig:
     max_interval_sec: float = 2.0
     # Concurrent browser tabs for chapter scraping (recommended 2-3; too high may trigger CF 429)
     chapter_concurrency: int = 2
-    # Image download concurrency
-    image_concurrency: int = 4
+    # Image download concurrency (2 is safest for readpai.com to avoid HTTP 429)
+    image_concurrency: int = 2
     # Network timeouts & retries
     page_timeout_ms: int = 30000
     image_timeout_sec: float = 20.0
