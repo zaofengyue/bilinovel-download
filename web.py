@@ -40,6 +40,7 @@ class TaskManager:
 
         self.running: bool = False
         self.paused: bool = False
+        self.run_id: str = ""
         self.current_task: asyncio.Task | None = None
         self.cancel_event = asyncio.Event()
         self.pause_event = asyncio.Event()
@@ -215,6 +216,7 @@ class TaskManager:
 
         self.running = True
         self.paused = False
+        self.run_id = uuid.uuid4().hex[:8]
         self.cancel_event.clear()
         self.pause_event.set()
         self.paused_message = None
@@ -225,6 +227,7 @@ class TaskManager:
         self.add_log("info", f"创建下载队列，共 {len(validated_jobs)} 项任务")
 
         async def _runner() -> None:
+            job_error_cnt = 0
             try:
                 while True:
                     async with self._scraper_lock:
@@ -284,8 +287,10 @@ class TaskManager:
                                             }
                                         )
                                 except Exception as job_err:
+                                    job_error_cnt += 1
                                     self.add_log("error", f"队列任务失败 (书号 {b_id}, 卷号 {v_spec}): {job_err}")
                         except Exception as e:
+                            job_error_cnt += 1
                             self.add_log("error", f"任务异常终止: {e}")
                         finally:
                             self.current_job = None
@@ -299,19 +304,27 @@ class TaskManager:
                     self.add_log("info", "队列任务已全部结束。")
                     if self.cancel_event.is_set():
                         self.progress = {"stage": "done", "current": 0, "total": 0, "message": "已取消"}
-                    elif self.reports:
+                    elif self.reports or job_error_cnt > 0:
                         ok_cnt = sum(1 for r in self.reports if r["is_complete"])
-                        fail_cnt = len(self.reports) - ok_cnt
-                        if fail_cnt == 0:
-                            self.progress = {"stage": "done", "current": 1, "total": 1, "message": "全部下载完成"}
-                        else:
+                        fail_vol_cnt = len(self.reports) - ok_cnt
+                        total_cnt = len(self.reports) + job_error_cnt
+                        total_fail = fail_vol_cnt + job_error_cnt
+                        if total_fail == 0:
                             self.progress = {
                                 "stage": "done",
                                 "current": ok_cnt,
                                 "total": len(self.reports),
-                                "message": f"下载结束（{fail_cnt} 卷有失败项）",
+                                "message": "全部下载完成",
                             }
-                        summary = f"成功打包 {ok_cnt} 卷" + (f"，{fail_cnt} 卷有失败项" if fail_cnt else "，全部校验通过！")
+                            summary = f"成功打包 {ok_cnt} 卷，全部校验通过！"
+                        else:
+                            self.progress = {
+                                "stage": "done",
+                                "current": ok_cnt,
+                                "total": total_cnt,
+                                "message": f"下载结束（{total_fail} 项失败）",
+                            }
+                            summary = f"成功打包 {ok_cnt} 卷，{total_fail} 项失败，请查看日志"
                         self._notify("哔哩轻小说下载完成", summary)
                     else:
                         self.progress = {"stage": "done", "current": 0, "total": 0, "message": "队列已结束"}
@@ -428,6 +441,7 @@ class TaskManager:
         return {
             "running": self.running,
             "paused": self.paused,
+            "run_id": self.run_id,
             "paused_message": self.paused_message,
             "current_job": self.current_job,
             "pending_queue": list(self.pending_queue),

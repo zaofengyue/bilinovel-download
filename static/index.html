@@ -425,12 +425,13 @@
 
 <script>
   let currentVols = [];
+  let currentCatalogBookId = '';
   let isPaused = false;
   let isQuerying = false;
   let prevRunning = false;
   let prevReportCount = 0;
   let initialPollDone = false;
-  let dismissedReportCount = 0;
+  let dismissedRunId = null;
   const PRESET_ORIGINS = [
     'https://www.linovelib.com',
     'https://www.bilinovel.com',
@@ -461,6 +462,7 @@
       if (!resp.ok) throw new Error(data.detail || '查询失败');
       document.getElementById('catTitle').textContent = data.title;
       document.getElementById('catMeta').textContent = `${data.author} · ${data.publisher || ''} · 共 ${data.volumes.length} 卷`;
+      currentCatalogBookId = String(data.book_id || bookId);
       currentVols = data.volumes;
       const doneSet = new Set(data.downloaded_volumes || []);
       const grid = document.getElementById('volGrid');
@@ -616,7 +618,19 @@
         banner.classList.remove('show');
       }
 
-      const p = st.progress || {};
+      const reports = st.reports || [];
+      const curRunId = st.run_id || '';
+      if (!initialPollDone) {
+        initialPollDone = true;
+        if (!st.running && curRunId) {
+          dismissedRunId = curRunId;
+        }
+      } else if (curRunId && curRunId !== dismissedRunId) {
+        dismissedRunId = null;
+      }
+      const isDismissedIdle = !st.running && dismissedRunId !== null && curRunId === dismissedRunId;
+
+      const p = isDismissedIdle ? {} : (st.progress || {});
       const statusPrefix = isPaused ? '[已暂停] ' : '';
       document.getElementById('progText').textContent = statusPrefix + (p.message || (st.running ? '运行中...' : '空闲'));
       const pct = p.total > 0 ? Math.round((p.current / p.total) * 100) : 0;
@@ -644,19 +658,7 @@
       if (atBottom) logBox.scrollTop = logBox.scrollHeight;
 
       const reportBox = document.getElementById('reportBox');
-      const reports = st.reports || [];
-      // On fresh page load / F5 while idle, hide previously finished bottom report summaries
-      if (!initialPollDone) {
-        initialPollDone = true;
-        if (!st.running) {
-          dismissedReportCount = reports.length;
-        }
-      } else if (st.running && !prevRunning) {
-        dismissedReportCount = 0;
-      } else if (reports.length < dismissedReportCount) {
-        dismissedReportCount = 0;
-      }
-      const visibleReports = reports.slice(dismissedReportCount);
+      const visibleReports = isDismissedIdle ? [] : reports;
       reportBox.innerHTML = visibleReports.map(r => {
         const badge = r.is_complete
           ? `<span class="badge badge-done">完整并已自检</span>`
@@ -670,6 +672,22 @@
           ${extra}
         </div>`;
       }).join('');
+
+      // Sync newly completed volumes into the currently displayed catalog grid (updates '已下' & '仅选未下')
+      if (currentCatalogBookId && reports.length > 0) {
+        for (const r of reports) {
+          if (r.is_complete && String(r.book_id) === currentCatalogBookId) {
+            const cb = document.querySelector(`#volGrid input[type="checkbox"][value="${r.volume_index}"]`);
+            if (cb && cb.dataset.done !== '1') {
+              cb.dataset.done = '1';
+              const span = cb.nextElementSibling;
+              if (span && !span.querySelector('.badge-done')) {
+                span.insertAdjacentHTML('beforeend', ' <span class="badge badge-done" style="font-size:11px;padding:1px 6px;">已下</span>');
+              }
+            }
+          }
+        }
+      }
 
       // Auto-refresh visible Cache or Bookshelf tab whenever a volume finishes or queue ends
       const finishedSomething = reports.length !== prevReportCount || (prevRunning && !st.running);
