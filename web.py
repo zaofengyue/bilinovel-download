@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from collections import deque
 from dataclasses import asdict
 from pathlib import Path
@@ -48,6 +49,8 @@ class TaskManager:
         self.progress: dict[str, Any] = {}
         self.logs: deque[dict[str, Any]] = deque(maxlen=300)
         self.reports: list[dict[str, Any]] = []
+        self.current_job: dict[str, str] | None = None
+        self.pending_queue: deque[dict[str, str]] = deque()
         self._scraper_lock = asyncio.Lock()
 
     def add_log(self, level: str, message: str) -> None:
@@ -91,8 +94,19 @@ class TaskManager:
         self.paused = False
         self.pause_event.set()
         self.human_resume_event.set()
-        self.add_log("warning", "收到取消请求，将在当前步骤结束后停止（已下内容保存在缓存中，不会打包残缺书）...")
+        cleared = len(self.pending_queue)
+        self.pending_queue.clear()
+        extra = f"（已同时清空 {cleared} 个等待中任务）" if cleared else ""
+        self.add_log("warning", f"收到取消请求，将在当前步骤结束后停止{extra}（已下内容保存在缓存中，不会打包残缺书）...")
         return True
+
+    def remove_queued_item(self, job_id: str) -> bool:
+        for item in list(self.pending_queue):
+            if item["id"] == job_id:
+                self.pending_queue.remove(item)
+                self.add_log("info", f"已从等待队列移除: 书号 {item['book_id']} (卷号 {item['volumes']})")
+                return True
+        return False
 
     async def query_catalog(self, book_id: str) -> dict[str, Any]:
         if self.running:
@@ -126,17 +140,31 @@ class TaskManager:
             finally:
                 await scraper.close()
 
-    def start_download_queue(self, queue: list[tuple[str, str]]) -> None:
-        """Start downloading one or more (book_id, volume_spec) items sequentially."""
-        if self.running:
-            raise HTTPException(status_code=409, detail="已有下载任务正在运行")
+    def start_download_queue(self, queue: list[tuple[str, str]]) -> dict[str, Any]:
+        """Start downloading or append (book_id, volume_spec) items to the live dynamic queue."""
         if not queue:
             raise HTTPException(status_code=400, detail="没有需要下载的分卷")
 
+        validated_jobs: list[dict[str, str]] = []
         for b_id, v_spec in queue:
-            vols = parse_volume_spec(v_spec)
+            b_id_clean = str(b_id).strip()
+            v_spec_clean = str(v_spec).strip()
+            if not b_id_clean.isdigit():
+                raise HTTPException(status_code=400, detail=f"书号必须为纯数字: {b_id_clean!r}")
+            vols = parse_volume_spec(v_spec_clean)
             if not vols:
-                raise HTTPException(status_code=400, detail=f"书号 {b_id} 未指定有效卷号")
+                raise HTTPException(status_code=400, detail=f"书号 {b_id_clean} 未指定有效卷号")
+            validated_jobs.append({"id": uuid.uuid4().hex[:8], "book_id": b_id_clean, "volumes": v_spec_clean})
+
+        # If a download is already running, dynamically append to pending_queue!
+        if self.running:
+            for job in validated_jobs:
+                self.pending_queue.append(job)
+                self.add_log("info", f"已追加到等待队列: 书号 {job['book_id']} (卷号 {job['volumes']})")
+            return {"ok": True, "queued": True, "queue_size": len(self.pending_queue)}
+
+        for job in validated_jobs:
+            self.pending_queue.append(job)
 
         self.running = True
         self.paused = False
@@ -144,9 +172,10 @@ class TaskManager:
         self.pause_event.set()
         self.paused_message = None
         self.reports = []
-        self.progress = {"stage": "init", "current": 0, "total": len(queue), "message": "准备启动..."}
+        self.current_job = None
+        self.progress = {"stage": "init", "current": 0, "total": len(validated_jobs), "message": "准备启动..."}
         self.logs.clear()
-        self.add_log("info", f"创建下载队列，共 {len(queue)} 本书")
+        self.add_log("info", f"创建下载队列，共 {len(validated_jobs)} 项任务")
 
         async def _runner() -> None:
             async with self._scraper_lock:
@@ -158,64 +187,71 @@ class TaskManager:
                     on_pause_for_human=self.pause_for_human,
                 )
                 try:
-                    for b_id, v_spec in queue:
-                        if self.cancel_event.is_set():
-                            break
-                        cat = await scraper.fetch_catalog(b_id)
-                        # Sync latest volume count if book is on bookshelf
-                        if self.bookshelf.get_book(b_id):
-                            self.bookshelf.upsert_book(
-                                book_id=b_id,
-                                title=cat.title,
-                                author=cat.author,
-                                publisher=cat.publisher,
-                                latest_volume_count=len(cat.volumes),
-                                cover_url=cat.cover_url,
-                            )
-                        valid_vols = parse_volume_spec(v_spec, max_volume=len(cat.volumes))
-                        for vol_idx in valid_vols:
-                            if self.cancel_event.is_set():
-                                break
-                            rep = await scraper.download_volume(
-                                book_id=b_id,
-                                volume_index=vol_idx,
-                                catalog=cat,
-                                cancel_event=self.cancel_event,
-                                pause_event=self.pause_event,
-                            )
-                            if rep.is_complete:
-                                self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
-                            self.reports.append(
-                                {
-                                    "book_id": rep.book_id,
-                                    "book_title": rep.book_title,
-                                    "volume_index": rep.volume_index,
-                                    "volume_name": rep.volume_name,
-                                    "is_complete": rep.is_complete,
-                                    "done_chapters": rep.done_chapters,
-                                    "total_chapters": rep.total_chapters,
-                                    "failed_chapters": rep.failed_chapters,
-                                    "done_images": rep.done_images,
-                                    "total_images": rep.total_images,
-                                    "failed_images": rep.failed_images,
-                                    "warnings": rep.warnings,
-                                    "epub_path": str(rep.epub_result.epub_path) if rep.epub_result else None,
-                                }
-                            )
-                    self.add_log("info", "队列任务已结束。")
+                    while self.pending_queue and not self.cancel_event.is_set():
+                        job = self.pending_queue.popleft()
+                        self.current_job = job
+                        b_id = job["book_id"]
+                        v_spec = job["volumes"]
+                        try:
+                            cat = await scraper.fetch_catalog(b_id)
+                            # Sync latest volume count if book is on bookshelf
+                            if self.bookshelf.get_book(b_id):
+                                self.bookshelf.upsert_book(
+                                    book_id=b_id,
+                                    title=cat.title,
+                                    author=cat.author,
+                                    publisher=cat.publisher,
+                                    latest_volume_count=len(cat.volumes),
+                                    cover_url=cat.cover_url,
+                                )
+                            valid_vols = parse_volume_spec(v_spec, max_volume=len(cat.volumes))
+                            for vol_idx in valid_vols:
+                                if self.cancel_event.is_set():
+                                    break
+                                rep = await scraper.download_volume(
+                                    book_id=b_id,
+                                    volume_index=vol_idx,
+                                    catalog=cat,
+                                    cancel_event=self.cancel_event,
+                                    pause_event=self.pause_event,
+                                )
+                                if rep.is_complete:
+                                    self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
+                                self.reports.append(
+                                    {
+                                        "book_id": rep.book_id,
+                                        "book_title": rep.book_title,
+                                        "volume_index": rep.volume_index,
+                                        "volume_name": rep.volume_name,
+                                        "is_complete": rep.is_complete,
+                                        "done_chapters": rep.done_chapters,
+                                        "total_chapters": rep.total_chapters,
+                                        "failed_chapters": rep.failed_chapters,
+                                        "done_images": rep.done_images,
+                                        "total_images": rep.total_images,
+                                        "failed_images": rep.failed_images,
+                                        "warnings": rep.warnings,
+                                        "epub_path": str(rep.epub_result.epub_path) if rep.epub_result else None,
+                                    }
+                                )
+                        except Exception as job_err:
+                            self.add_log("error", f"队列任务失败 (书号 {b_id}, 卷号 {v_spec}): {job_err}")
+                    self.add_log("info", "队列任务已全部结束。")
                 except Exception as e:
                     self.add_log("error", f"任务异常终止: {e}")
                 finally:
                     await scraper.close()
                     self.running = False
                     self.paused = False
+                    self.current_job = None
                     self.pause_event.set()
                     self.paused_message = None
 
         self.current_task = asyncio.create_task(_runner())
+        return {"ok": True, "queued": False, "queue_size": len(self.pending_queue)}
 
-    def start_download(self, book_id: str, volume_spec: str) -> None:
-        self.start_download_queue([(book_id, volume_spec)])
+    def start_download(self, book_id: str, volume_spec: str) -> dict[str, Any]:
+        return self.start_download_queue([(book_id, volume_spec)])
 
     async def _fetch_cover_thumbnail(self, scraper: BiliNovelScraper, book_id: str, cover_url: str | None) -> None:
         if not cover_url or self.bookshelf.cover_path(book_id).exists():
@@ -317,6 +353,8 @@ class TaskManager:
             "running": self.running,
             "paused": self.paused,
             "paused_message": self.paused_message,
+            "current_job": self.current_job,
+            "pending_queue": list(self.pending_queue),
             "progress": self.progress,
             "logs": list(self.logs),
             "reports": self.reports,
@@ -398,10 +436,14 @@ async def api_catalog(book_id: str) -> dict[str, Any]:
 @app.post("/api/tasks/download")
 async def api_start_download(req: DownloadRequest) -> dict[str, Any]:
     try:
-        manager.start_download(req.book_id.strip(), req.volumes.strip())
-        return {"ok": True}
+        return manager.start_download(req.book_id.strip(), req.volumes.strip())
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/tasks/queue/{job_id}")
+async def api_remove_queued_job(job_id: str) -> dict[str, Any]:
+    return {"ok": manager.remove_queued_item(job_id.strip())}
 
 
 @app.post("/api/tasks/pause")
@@ -570,5 +612,5 @@ async def api_bookshelf_download_new(req: BookshelfDownloadNewRequest) -> dict[s
             queue.append((str(b["book_id"]), ",".join(str(v) for v in missing)))
     if not queue:
         raise HTTPException(status_code=400, detail="当前没有需要下载的新卷")
-    manager.start_download_queue(queue)
-    return {"ok": True, "books": len(queue)}
+    res = manager.start_download_queue(queue)
+    return {**res, "books": len(queue)}
