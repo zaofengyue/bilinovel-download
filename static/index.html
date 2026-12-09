@@ -485,7 +485,9 @@
   }
 
   async function resumeHuman() {
+    document.getElementById('humanBanner').classList.remove('show');
     await fetch('/api/tasks/resume-human', { method: 'POST' });
+    pollState();
   }
 
   async function removeQueuedJob(jobId) {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 from urllib.parse import urlparse
@@ -137,6 +138,7 @@ class BrowserSession:
         self._start_lock = asyncio.Lock()
         self._human_check_lock = asyncio.Lock()
         self._allow_full_resources = False
+        self._last_human_check_resolved_at = 0.0
 
     def _log(self, level: str, msg: str) -> None:
         if self._on_log:
@@ -241,12 +243,16 @@ class BrowserSession:
 
     async def _handle_human_check(self, url: str) -> None:
         async with self._human_check_lock:
+            # If another concurrent tab just resolved the same verification burst within 5s, skip duplicate prompt
+            if time.monotonic() - self._last_human_check_resolved_at < 5.0:
+                return
             msg = f"访问 {url} 时遇到站点校验或限流页面。请在打开的浏览器窗口中手动完成验证后继续。"
             self._log("warning", msg)
             if self._on_pause_for_human:
                 self._allow_full_resources = True
                 try:
                     await self._on_pause_for_human(msg)
+                    self._last_human_check_resolved_at = time.monotonic()
                 finally:
                     self._allow_full_resources = False
             else:

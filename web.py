@@ -68,6 +68,7 @@ class TaskManager:
     def resume_human(self) -> bool:
         if self.paused_message is None:
             return False
+        self.paused_message = None
         self.human_resume_event.set()
         return True
 
