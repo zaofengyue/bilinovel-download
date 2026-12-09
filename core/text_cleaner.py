@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
@@ -94,6 +94,39 @@ def normalize_image_url(raw_src: str, site_origin: str = DEFAULT_SITE_ORIGIN) ->
     if src.startswith("/"):
         return urljoin(site_origin, src)
     return urljoin(site_origin + "/", src)
+
+
+def is_broken_chapter_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return not u or "javascript" in u or "cid" in u
+
+
+def validate_repaired_chapter_url(
+    raw_href: str | None,
+    origin: str,
+    book_id: str,
+    chap_urls: list[str],
+    target_idx: int,
+) -> str | None:
+    """
+    Normalize and validate a repaired chapter URL:
+    1. Must resolve to a genuine chapter path `^/novel/{book_id}/\\d+\\.html$` (rejects /catalog, book main page, etc.).
+    2. Must NOT collide with any other chapter's existing valid URL in this volume (prevents self-loop & chapter-skip).
+    """
+    if not raw_href or is_broken_chapter_url(raw_href):
+        return None
+    fixed = urljoin(origin, raw_href)
+    fixed = re.sub(r"_\d+(?=\.html$)", "", fixed)
+    path = urlparse(fixed).path
+    if not re.match(rf"^/novel/{re.escape(str(book_id))}/\d+\.html$", path):
+        return None
+    for j, existing in enumerate(chap_urls):
+        if j == target_idx or is_broken_chapter_url(existing):
+            continue
+        existing_norm_path = re.sub(r"_\d+(?=\.html$)", "", urlparse(existing).path)
+        if existing_norm_path == path:
+            return None
+    return fixed
 
 
 def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:

@@ -80,22 +80,30 @@ EXTRACT_CHAPTER_JS = r"""
             nextHref = String(window.ReadParams.url_next);
         }
     }
-    const checkAnchors = (nodes) => {
+    const checkAnchors = (nodes, exactOnly) => {
+        const prevExact = ['上一页', '上一頁', '上一章'];
+        const nextExact = ['下一页', '下一頁', '下一章'];
         for (const a of nodes) {
             const txt = (a.textContent || '').trim();
             const href = a.getAttribute('href');
             if (!href || href.includes('javascript')) continue;
-            if (!prevHref && (txt.includes('上一页') || txt.includes('上一頁') || txt.includes('上一章'))) {
+            const matchPrev = exactOnly
+                ? prevExact.includes(txt)
+                : prevExact.some(k => txt.includes(k));
+            const matchNext = exactOnly
+                ? nextExact.includes(txt)
+                : nextExact.some(k => txt.includes(k));
+            if (!prevHref && matchPrev) {
                 prevHref = href;
             }
-            if (!nextHref && (txt.includes('下一页') || txt.includes('下一頁') || txt.includes('下一章'))) {
+            if (!nextHref && matchNext) {
                 nextHref = href;
             }
         }
     };
-    checkAnchors(document.querySelectorAll('.mlfy_page a, #footlink a, .read-page a'));
+    checkAnchors(document.querySelectorAll('.mlfy_page a, #footlink a, .read-page a'), false);
     if (!prevHref || !nextHref) {
-        checkAnchors(document.querySelectorAll('a[href]'));
+        checkAnchors(document.querySelectorAll('a[href]'), true);
     }
 
     const fullHtml = document.documentElement.outerHTML;

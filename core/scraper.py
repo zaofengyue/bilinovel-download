@@ -14,7 +14,13 @@ from .config import AppConfig
 from .epub_builder import EpubBuildResult, build_volume_epub
 from .image_downloader import ImageDownloader
 from .storage import ChapterRecord, StateStore, atomic_write_text
-from .text_cleaner import HTML_PARSER, clean_chapter_page_html, normalize_image_url
+from .text_cleaner import (
+    HTML_PARSER,
+    clean_chapter_page_html,
+    is_broken_chapter_url as _is_broken_url,
+    normalize_image_url,
+    validate_repaired_chapter_url,
+)
 
 
 @dataclass
@@ -60,6 +66,34 @@ class VolumeDownloadReport:
 def _is_broken_url(url: str) -> bool:
     u = (url or "").strip().lower()
     return not u or "javascript" in u or "cid" in u
+
+
+def validate_repaired_chapter_url(
+    raw_href: str | None,
+    origin: str,
+    book_id: str,
+    chap_urls: list[str],
+    target_idx: int,
+) -> str | None:
+    """
+    Normalize and validate a repaired chapter URL:
+    1. Must resolve to a genuine chapter path `^/novel/{book_id}/\\d+\\.html$` (rejects /catalog, book main page, etc.).
+    2. Must NOT collide with any other chapter's existing valid URL in this volume (prevents self-loop & chapter-skip).
+    """
+    if not raw_href or _is_broken_url(raw_href):
+        return None
+    fixed = urljoin(origin, raw_href)
+    fixed = re.sub(r"_\d+(?=\.html$)", "", fixed)
+    path = urlparse(fixed).path
+    if not re.match(rf"^/novel/{re.escape(str(book_id))}/\d+\.html$", path):
+        return None
+    for j, existing in enumerate(chap_urls):
+        if j == target_idx or _is_broken_url(existing):
+            continue
+        existing_norm_path = re.sub(r"_\d+(?=\.html$)", "", urlparse(existing).path)
+        if existing_norm_path == path:
+            return None
+    return fixed
 
 
 class BiliNovelScraper:
@@ -262,15 +296,15 @@ class BiliNovelScraper:
             status="downloading",
         )
 
-        # Register chapters in SQLite (preserving already-done chapters)
-        for idx, (t, u) in enumerate(zip(chap_titles, chap_urls)):
-            self.store.ensure_chapter(book_id, volume_index, idx, t, u)
-
-        # Reuse any previously repaired valid URLs already stored in SQLite
+        # Reuse any previously repaired valid URLs from SQLite BEFORE ensure_chapter overwrites non-done rows
         existing_records = self.store.get_chapters(book_id, volume_index)
         for idx, rec in enumerate(existing_records):
             if idx < len(chap_urls) and _is_broken_url(chap_urls[idx]) and not _is_broken_url(rec.url):
                 chap_urls[idx] = rec.url
+
+        # Register chapters in SQLite (preserving already-done chapters and recovered URLs)
+        for idx, (t, u) in enumerate(zip(chap_titles, chap_urls)):
+            self.store.ensure_chapter(book_id, volume_index, idx, t, u)
 
         # Repair broken chapter URLs before scraping
         forward_repair_indices = await self._repair_chapter_urls(book_id, volume_index, chap_titles, chap_urls)
@@ -311,14 +345,17 @@ class BiliNovelScraper:
                                 else src_url
                             )
                             snap = await self.browser.fetch_chapter_page(last_page_url)
-                            if snap.next_href and not _is_broken_url(snap.next_href):
-                                fixed_next = urljoin(self.origin, snap.next_href)
-                                fixed_next = re.sub(r"_\d+(?=\.html$)", "", fixed_next)
+                            fixed_next = validate_repaired_chapter_url(
+                                snap.next_href, self.origin, book_id, chap_urls, idx + 1
+                            )
+                            if fixed_next:
                                 chap_urls[idx + 1] = fixed_next
                                 self.store.ensure_chapter(
                                     book_id, volume_index, idx + 1, chap_titles[idx + 1], fixed_next
                                 )
                                 self._log("info", f"已从已缓存章末页正向修复下一章链接: {chap_titles[idx + 1]} -> {fixed_next}")
+                            else:
+                                self._log("warning", f"已缓存章末页的下一章链接未通过校验 ({snap.next_href!r})，拒绝伪修复/串章")
                         except Exception as repair_err:
                             self._log("warning", f"从已缓存章正向修复下一章链接失败: {repair_err}")
                 async with progress_lock:
@@ -374,9 +411,15 @@ class BiliNovelScraper:
                     )
 
                 if need_next_chap_url and next_chap_url and idx + 1 < total_chaps:
-                    chap_urls[idx + 1] = next_chap_url
-                    self.store.ensure_chapter(book_id, volume_index, idx + 1, chap_titles[idx + 1], next_chap_url)
-                    self._log("info", f"已正向修复下一章链接: {chap_titles[idx + 1]} -> {next_chap_url}")
+                    fixed_next = validate_repaired_chapter_url(
+                        next_chap_url, self.origin, book_id, chap_urls, idx + 1
+                    )
+                    if fixed_next:
+                        chap_urls[idx + 1] = fixed_next
+                        self.store.ensure_chapter(book_id, volume_index, idx + 1, chap_titles[idx + 1], fixed_next)
+                        self._log("info", f"已正向修复下一章链接: {chap_titles[idx + 1]} -> {fixed_next}")
+                    else:
+                        self._log("warning", f"正向修复链接未通过校验 ({next_chap_url!r})，拒绝伪修复/串章")
 
             except asyncio.CancelledError:
                 self._log("warning", f"章节下载已取消: {rec.title}")
@@ -507,10 +550,8 @@ class BiliNovelScraper:
                 if not await _try_backward(i + 1):
                     return False
             snap = await self.browser.fetch_chapter_page(chap_urls[i + 1])
-            if snap.prev_href and not _is_broken_url(snap.prev_href):
-                fixed = urljoin(self.origin, snap.prev_href)
-                # Normalize paginated suffix (e.g. 12345_3.html -> 12345.html) so previous chapter starts at page 1
-                fixed = re.sub(r"_\d+(?=\.html$)", "", fixed)
+            fixed = validate_repaired_chapter_url(snap.prev_href, self.origin, book_id, chap_urls, i)
+            if fixed:
                 chap_urls[i] = fixed
                 self.store.ensure_chapter(book_id, volume_index, i, chap_titles[i], fixed)
                 self._log("info", f"反向修复章节链接成功: {chap_titles[i]} -> {fixed}")
