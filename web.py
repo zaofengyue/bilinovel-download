@@ -178,26 +178,36 @@ class TaskManager:
                 raise HTTPException(status_code=400, detail=f"书号 {b_id_clean} 未指定有效卷号")
             validated_jobs.append({"id": uuid.uuid4().hex[:8], "book_id": b_id_clean, "volumes": v_spec_clean})
 
-        # If a download is already running, dynamically append to pending_queue (deduplicated, unless cancelling)
+        # If a download is already running, dynamically append to pending_queue (volume-level deduplication)
         if self.running:
             if self.cancel_event.is_set():
                 raise HTTPException(status_code=409, detail="正在取消当前任务，请稍候 1 秒后再试")
-            existing_keys: set[tuple[str, str]] = {
-                (q["book_id"], q["volumes"]) for q in self.pending_queue
-            }
+            existing_vols: set[tuple[str, int]] = set()
             if self.current_job:
-                existing_keys.add((self.current_job["book_id"], self.current_job["volumes"]))
+                for v in parse_volume_spec(self.current_job["volumes"]):
+                    existing_vols.add((self.current_job["book_id"], v))
+            for q in self.pending_queue:
+                for v in parse_volume_spec(q["volumes"]):
+                    existing_vols.add((q["book_id"], v))
+
             added = 0
             for job in validated_jobs:
-                key = (job["book_id"], job["volumes"])
-                if key in existing_keys:
+                b_id = job["book_id"]
+                new_vols = [v for v in parse_volume_spec(job["volumes"]) if (b_id, v) not in existing_vols]
+                if not new_vols:
                     continue
-                existing_keys.add(key)
-                self.pending_queue.append(job)
+                for v in new_vols:
+                    existing_vols.add((b_id, v))
+                filtered_job = {
+                    "id": job["id"],
+                    "book_id": b_id,
+                    "volumes": ",".join(str(v) for v in new_vols),
+                }
+                self.pending_queue.append(filtered_job)
                 added += 1
-                self.add_log("info", f"已追加到等待队列: 书号 {job['book_id']} (卷号 {job['volumes']})")
+                self.add_log("info", f"已追加到等待队列: 书号 {b_id} (卷号 {filtered_job['volumes']})")
             if added == 0:
-                raise HTTPException(status_code=409, detail="该任务已在下载或等待队列中")
+                raise HTTPException(status_code=409, detail="所选分卷已在下载或等待队列中")
             return {"ok": True, "queued": True, "added": added, "queue_size": len(self.pending_queue)}
 
         for job in validated_jobs:

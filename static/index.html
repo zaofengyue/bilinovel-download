@@ -426,6 +426,8 @@
   let currentVols = [];
   let isPaused = false;
   let isQuerying = false;
+  let prevRunning = false;
+  let prevReportCount = 0;
   const PRESET_ORIGINS = [
     'https://www.linovelib.com',
     'https://www.bilinovel.com',
@@ -631,7 +633,8 @@
       if (atBottom) logBox.scrollTop = logBox.scrollHeight;
 
       const reportBox = document.getElementById('reportBox');
-      reportBox.innerHTML = (st.reports || []).map(r => {
+      const reports = st.reports || [];
+      reportBox.innerHTML = reports.map(r => {
         const badge = r.is_complete
           ? `<span class="badge badge-done">完整并已自检</span>`
           : `<span class="badge badge-inc">有失败项（未打包）</span>`;
@@ -644,6 +647,19 @@
           ${extra}
         </div>`;
       }).join('');
+
+      // Auto-refresh visible Cache or Bookshelf tab whenever a volume finishes or queue ends
+      const finishedSomething = reports.length !== prevReportCount || (prevRunning && !st.running);
+      prevRunning = !!st.running;
+      prevReportCount = reports.length;
+      if (finishedSomething) {
+        if (!document.getElementById('tab-cache').classList.contains('hidden')) {
+          loadCache(false);
+        }
+        if (!document.getElementById('tab-shelf').classList.contains('hidden')) {
+          loadBookshelf();
+        }
+      }
     } catch (e) {}
   }
 
