@@ -178,14 +178,27 @@ class TaskManager:
                 raise HTTPException(status_code=400, detail=f"书号 {b_id_clean} 未指定有效卷号")
             validated_jobs.append({"id": uuid.uuid4().hex[:8], "book_id": b_id_clean, "volumes": v_spec_clean})
 
-        # If a download is already running, dynamically append to pending_queue (unless currently cancelling)
+        # If a download is already running, dynamically append to pending_queue (deduplicated, unless cancelling)
         if self.running:
             if self.cancel_event.is_set():
                 raise HTTPException(status_code=409, detail="正在取消当前任务，请稍候 1 秒后再试")
+            existing_keys: set[tuple[str, str]] = {
+                (q["book_id"], q["volumes"]) for q in self.pending_queue
+            }
+            if self.current_job:
+                existing_keys.add((self.current_job["book_id"], self.current_job["volumes"]))
+            added = 0
             for job in validated_jobs:
+                key = (job["book_id"], job["volumes"])
+                if key in existing_keys:
+                    continue
+                existing_keys.add(key)
                 self.pending_queue.append(job)
+                added += 1
                 self.add_log("info", f"已追加到等待队列: 书号 {job['book_id']} (卷号 {job['volumes']})")
-            return {"ok": True, "queued": True, "queue_size": len(self.pending_queue)}
+            if added == 0:
+                raise HTTPException(status_code=409, detail="该任务已在下载或等待队列中")
+            return {"ok": True, "queued": True, "added": added, "queue_size": len(self.pending_queue)}
 
         for job in validated_jobs:
             self.pending_queue.append(job)
@@ -552,12 +565,30 @@ async def api_clear_all_cache() -> dict[str, Any]:
     return {"ok": True, "deleted": deleted}
 
 
+@app.post("/api/cache/retry-incomplete")
+async def api_retry_all_incomplete() -> dict[str, Any]:
+    rows = manager.store.list_cached_volumes()
+    by_book: dict[str, list[int]] = {}
+    for r in rows:
+        if r.get("status") != "done":
+            b_id = str(r["book_id"])
+            by_book.setdefault(b_id, []).append(int(r["volume_index"]))
+    queue = [(b_id, ",".join(str(v) for v in sorted(set(vols)))) for b_id, vols in by_book.items()]
+    if not queue:
+        raise HTTPException(status_code=400, detail="当前没有未完成的缓存卷")
+    res = manager.start_download_queue(queue)
+    return {**res, "books": len(queue)}
+
+
 @app.delete("/api/cache/{book_id}/{volume_index}")
 async def api_delete_cache(book_id: str, volume_index: int) -> dict[str, Any]:
     if manager.running:
         raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请暂停/取消或等待完成后再删除缓存")
-    deleted = manager.store.delete_volume_cache(book_id.strip(), volume_index)
-    return {"ok": deleted}
+    try:
+        deleted = manager.store.delete_volume_cache(book_id.strip(), volume_index)
+        return {"ok": deleted}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def _pick_folder_windows(initial_dir: str) -> str | None:

@@ -315,6 +315,7 @@
         <strong>已缓存分卷（支持断点续传 / 仅重试失败项 / 本地免联网重打包）</strong>
         <div class="row">
           <button class="secondary" id="btnRefreshCache" onclick="loadCache(true)">刷新</button>
+          <button class="primary" id="btnRetryAllIncomplete" onclick="retryAllIncomplete(this)" disabled>续传全部未完成</button>
           <button class="danger" id="btnClearAllCache" onclick="clearAllCache()">全部删除</button>
         </div>
       </div>
@@ -655,6 +656,13 @@
     try {
       const resp = await fetch('/api/cache', { cache: 'no-store' });
       const rows = await resp.json();
+      const incCount = rows.filter(r => r.status !== 'done').length;
+      const retryAllBtn = document.getElementById('btnRetryAllIncomplete');
+      if (retryAllBtn) {
+        retryAllBtn.textContent = incCount > 0 ? `续传全部未完成 (${incCount})` : '续传全部未完成';
+        retryAllBtn.dataset.origText = retryAllBtn.textContent;
+        retryAllBtn.disabled = incCount === 0;
+      }
       const tbody = document.getElementById('cacheBody');
       if (!rows.length) {
         tbody.innerHTML = '<tr><td colspan="7" class="subtitle">暂无本地缓存记录</td></tr>';
@@ -687,6 +695,14 @@
       }
       if (showFeedback) alert('刷新缓存列表失败: ' + e.message);
     }
+  }
+
+  async function retryAllIncomplete(btnEl) {
+    const resp = await fetch('/api/cache/retry-incomplete', { method: 'POST' });
+    const data = await resp.json();
+    if (!resp.ok) return alert(data.detail || '续传启动失败');
+    flashButton(btnEl, data.queued ? '已全部入队 ✓' : '已全部开始 ✓');
+    pollState();
   }
 
   async function clearAllCache() {

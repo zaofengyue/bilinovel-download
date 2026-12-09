@@ -443,6 +443,9 @@ class StateStore:
 
     def delete_volume_cache(self, book_id: str, volume_index: int) -> bool:
         """Delete only the cached chapters/images and DB records for a volume (never touches generated EPUBs)."""
+        book_id = str(book_id or "").strip()
+        if not book_id.isdigit():
+            raise ValueError(f"无效的书号: {book_id!r}")
         vol_dir = self.cache_dir / f"book_{book_id}" / f"vol_{volume_index:03d}"
         if vol_dir.exists():
             shutil.rmtree(vol_dir, ignore_errors=True)
