@@ -266,6 +266,12 @@ class BiliNovelScraper:
         for idx, (t, u) in enumerate(zip(chap_titles, chap_urls)):
             self.store.ensure_chapter(book_id, volume_index, idx, t, u)
 
+        # Reuse any previously repaired valid URLs already stored in SQLite
+        existing_records = self.store.get_chapters(book_id, volume_index)
+        for idx, rec in enumerate(existing_records):
+            if idx < len(chap_urls) and _is_broken_url(chap_urls[idx]) and not _is_broken_url(rec.url):
+                chap_urls[idx] = rec.url
+
         # Repair broken chapter URLs before scraping
         forward_repair_indices = await self._repair_chapter_urls(book_id, volume_index, chap_titles, chap_urls)
 
@@ -294,6 +300,27 @@ class BiliNovelScraper:
             # Resume check: skip already completed chapters whose file still exists
             if rec.status == "done" and rec.content_path and Path(rec.content_path).exists():
                 self._log("info", f"[跳过已缓存] ({idx + 1}/{total_chaps}) {rec.title}")
+                # Even when skipped from cache, still perform forward link repair if the next chapter is broken!
+                if idx in forward_repair_indices and idx + 1 < total_chaps and _is_broken_url(chap_urls[idx + 1]):
+                    src_url = chap_urls[idx] if not _is_broken_url(chap_urls[idx]) else rec.url
+                    if not _is_broken_url(src_url):
+                        try:
+                            last_page_url = (
+                                re.sub(r"\.html$", f"_{rec.page_count}.html", src_url)
+                                if rec.page_count > 1
+                                else src_url
+                            )
+                            snap = await self.browser.fetch_chapter_page(last_page_url)
+                            if snap.next_href and not _is_broken_url(snap.next_href):
+                                fixed_next = urljoin(self.origin, snap.next_href)
+                                fixed_next = re.sub(r"_\d+(?=\.html$)", "", fixed_next)
+                                chap_urls[idx + 1] = fixed_next
+                                self.store.ensure_chapter(
+                                    book_id, volume_index, idx + 1, chap_titles[idx + 1], fixed_next
+                                )
+                                self._log("info", f"已从已缓存章末页正向修复下一章链接: {chap_titles[idx + 1]} -> {fixed_next}")
+                        except Exception as repair_err:
+                            self._log("warning", f"从已缓存章正向修复下一章链接失败: {repair_err}")
                 async with progress_lock:
                     all_warnings.extend(rec.warnings)
                     completed_chaps += 1

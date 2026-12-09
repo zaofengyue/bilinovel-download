@@ -69,20 +69,33 @@ EXTRACT_CHAPTER_JS = r"""
         clonePs[indicesToRemove[j]].remove();
     }
 
-    // Extract prev/next navigation links (Simplified + Traditional Chinese)
+    // Extract prev/next navigation links (prefer ReadParams JS globals, then nav selectors, then all anchors)
     let prevHref = null;
     let nextHref = null;
-    const navLinks = document.querySelectorAll('.mlfy_page a, #footlink a, .read-page a');
-    for (const a of navLinks) {
-        const txt = (a.textContent || '').trim();
-        const href = a.getAttribute('href');
-        if (!href) continue;
-        if (txt.includes('上一页') || txt.includes('上一頁') || txt.includes('上一章')) {
-            prevHref = prevHref || href;
+    if (typeof window.ReadParams === 'object' && window.ReadParams) {
+        if (window.ReadParams.url_previous && !String(window.ReadParams.url_previous).includes('javascript')) {
+            prevHref = String(window.ReadParams.url_previous);
         }
-        if (txt.includes('下一页') || txt.includes('下一頁') || txt.includes('下一章')) {
-            nextHref = nextHref || href;
+        if (window.ReadParams.url_next && !String(window.ReadParams.url_next).includes('javascript')) {
+            nextHref = String(window.ReadParams.url_next);
         }
+    }
+    const checkAnchors = (nodes) => {
+        for (const a of nodes) {
+            const txt = (a.textContent || '').trim();
+            const href = a.getAttribute('href');
+            if (!href || href.includes('javascript')) continue;
+            if (!prevHref && (txt.includes('上一页') || txt.includes('上一頁') || txt.includes('上一章'))) {
+                prevHref = href;
+            }
+            if (!nextHref && (txt.includes('下一页') || txt.includes('下一頁') || txt.includes('下一章'))) {
+                nextHref = href;
+            }
+        }
+    };
+    checkAnchors(document.querySelectorAll('.mlfy_page a, #footlink a, .read-page a'));
+    if (!prevHref || !nextHref) {
+        checkAnchors(document.querySelectorAll('a[href]'));
     }
 
     const fullHtml = document.documentElement.outerHTML;
