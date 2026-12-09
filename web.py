@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -177,8 +178,10 @@ class TaskManager:
                 raise HTTPException(status_code=400, detail=f"书号 {b_id_clean} 未指定有效卷号")
             validated_jobs.append({"id": uuid.uuid4().hex[:8], "book_id": b_id_clean, "volumes": v_spec_clean})
 
-        # If a download is already running, dynamically append to pending_queue!
+        # If a download is already running, dynamically append to pending_queue (unless currently cancelling)
         if self.running:
+            if self.cancel_event.is_set():
+                raise HTTPException(status_code=409, detail="正在取消当前任务，请稍候 1 秒后再试")
             for job in validated_jobs:
                 self.pending_queue.append(job)
                 self.add_log("info", f"已追加到等待队列: 书号 {job['book_id']} (卷号 {job['volumes']})")
@@ -406,13 +409,18 @@ app = FastAPI(title="哔哩轻小说高可靠 EPUB 下载器")
 async def _localhost_csrf_guard(request: Request, call_next):
     """Block cross-origin mutating requests from external websites to localhost API."""
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
-        origin = (request.headers.get("origin") or "").strip().lower()
-        if origin and not (
-            origin.startswith("http://127.0.0.1:")
-            or origin.startswith("http://localhost:")
-            or origin in ("http://127.0.0.1", "http://localhost")
-        ):
-            return JSONResponse(status_code=403, content={"detail": "Forbidden cross-origin request"})
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(status_code=403, content={"detail": "Forbidden cross-site request"})
+        origin = (request.headers.get("origin") or "").strip()
+        if origin:
+            parsed = urlparse(origin)
+            allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+            req_host = (request.headers.get("host") or "").split(":")[0].strip().lower()
+            if req_host:
+                allowed_hosts.add(req_host)
+            if (parsed.hostname or "").lower() not in allowed_hosts:
+                return JSONResponse(status_code=403, content={"detail": "Forbidden cross-origin request"})
     return await call_next(request)
 
 

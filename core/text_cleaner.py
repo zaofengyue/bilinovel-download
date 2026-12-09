@@ -98,8 +98,8 @@ def normalize_image_url(raw_src: str, site_origin: str = DEFAULT_SITE_ORIGIN) ->
 
 def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:
     """
-    Restore woff2-obfuscated PUA characters and filter out zero-width decoy Chinese characters
-    that read.woff2 renders as invisible blanks.
+    Restore woff2-obfuscated PUA characters and drop ONLY the zero-width decoy characters
+    defined in read.woff2 (RUBBISH_BLANK_SET), preserving rare CJK & Traditional characters.
     """
     out: list[str] = []
     unmapped: set[str] = set()
@@ -113,11 +113,6 @@ def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:
         elif ch in RUBBISH_BLANK_SET:
             # Zero-width decoy character defined in read.woff2 — drop cleanly
             continue
-        elif ch in CHINESE_PUNCTUATION or (0x20 <= code <= 0x7E):
-            out.append(ch)
-        elif 0x4E00 <= code <= 0x9FFF:
-            # Unmapped CJK ideograph inside a read.woff2 obfuscated paragraph is a zero-width decoy
-            continue
         else:
             out.append(ch)
     warnings: list[str] = []
@@ -128,33 +123,46 @@ def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:
 
 
 def _strip_notice_in_dom(container: Tag) -> None:
-    """Remove the trailing notice block and all subsequent siblings at the DOM level (never truncating tags)."""
+    """Remove the trailing notice text/element and all subsequent siblings (including bare text) at DOM level."""
     for node in list(container.descendants):
         if type(node) is NavigableString:
             txt = str(node)
             if any(marker in txt for marker in NOTICE_MARKERS):
-                # Walk up to direct child of container so we cleanly remove the whole notice element & siblings after it
+                # 1. Remove everything from the notice marker onward inside this text node
+                idx = min((txt.find(m) for m in NOTICE_MARKERS if m in txt), default=-1)
+                prefix = re.sub(r"[—\-─]+$", "", txt[:idx]) if idx >= 0 else ""
+
+                # 2. Remove all following siblings at every ancestor level up to container
+                cur = node
+                while cur is not None and cur is not container:
+                    for sib in list(cur.next_siblings):
+                        sib.extract()
+                    cur = cur.parent
+
                 top = node
                 while top.parent is not None and top.parent is not container:
                     top = top.parent
-                if top.parent is container:
-                    for sib in list(top.find_next_siblings()):
-                        sib.extract()
-                    top.extract()
+
+                if prefix.strip():
+                    node.replace_with(prefix)
                 else:
-                    # Direct text node inside container
-                    idx = min((txt.find(m) for m in NOTICE_MARKERS if m in txt), default=-1)
-                    if idx >= 0:
-                        prefix = txt[:idx]
-                        for sib in list(node.find_next_siblings()):
-                            sib.extract()
-                        if prefix.strip():
-                            node.replace_with(prefix)
+                    node.extract()
+
+                # Clean trailing <br/> inside top if notice shared a <p> with body text, and drop top if now empty
+                if isinstance(top, Tag) and top is not container:
+                    while top.contents:
+                        last_child = top.contents[-1]
+                        if type(last_child) is NavigableString and not str(last_child).strip():
+                            last_child.extract()
+                        elif isinstance(last_child, Tag) and last_child.name == "br":
+                            last_child.decompose()
                         else:
-                            node.extract()
+                            break
+                    if not top.find("img") and not top.get_text(strip=True):
+                        top.decompose()
                 break
 
-    # Remove trailing <br/> or empty text nodes left right before the notice
+    # Remove trailing <br/> or empty text nodes left right before the notice in container
     while container.contents:
         last = container.contents[-1]
         if type(last) is NavigableString and not str(last).strip():
@@ -223,21 +231,16 @@ def clean_chapter_page_html(
     # 4. Strip trailing notice block in DOM BEFORE woff2 restoration (fixes P0-1 & P0-2)
     _strip_notice_in_dom(container)
 
-    # 5. Restore woff2 obfuscated paragraphs (prefer browser-marked data-woff2="1", fallback to any <p> with PUA)
+    # 5. Restore woff2 obfuscated text nodes (only when node actually contains PUA chars, avoiding false positives)
     if has_woff2:
-        p_tags = container.find_all("p")
-        for p in p_tags:
-            is_marked = p.get("data-woff2") == "1"
-            p_text = p.get_text()
-            has_pua = any(0xE000 <= ord(c) <= 0xF8FF for c in p_text)
-            if is_marked or has_pua:
-                for node in list(p.descendants):
-                    if type(node) is NavigableString:
-                        txt = str(node)
-                        if txt.strip():
-                            restored, p_warnings = restore_woff2_paragraph(txt)
-                            node.replace_with(restored)
-                            warnings.extend(p_warnings)
+        for p in container.find_all("p"):
+            for node in list(p.descendants):
+                if type(node) is NavigableString:
+                    txt = str(node)
+                    if any(0xE000 <= ord(c) <= 0xF8FF for c in txt):
+                        restored, p_warnings = restore_woff2_paragraph(txt)
+                        node.replace_with(restored)
+                        warnings.extend(p_warnings)
 
     # 6. Strip data-* attributes on <p>
     for p in container.find_all("p"):

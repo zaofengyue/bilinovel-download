@@ -65,6 +65,7 @@ p {
   margin: 0.45em 0;
 }
 .illus {
+  display: block;
   text-align: center;
   margin: 0.8em 0;
   text-indent: 0;
