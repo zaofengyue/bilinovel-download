@@ -8,14 +8,33 @@
     :root {
       --bg: #0f172a;
       --card: #1e293b;
+      --surface: #0f172a;
+      --log-bg: #020617;
       --border: #334155;
       --text: #e2e8f0;
       --muted: #94a3b8;
+      --sec-bg: #334155;
       --accent: #f97316;
       --accent-hover: #ea580c;
       --ok: #22c55e;
       --warn: #eab308;
       --err: #ef4444;
+      --log-info: #93c5fd;
+      --log-warn: #fde047;
+      --log-err: #fca5a5;
+    }
+    :root[data-theme="light"] {
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --surface: #f8fafc;
+      --log-bg: #f8fafc;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --sec-bg: #e2e8f0;
+      --log-info: #1d4ed8;
+      --log-warn: #a16207;
+      --log-err: #dc2626;
     }
     * { box-sizing: border-box; }
     body {
@@ -41,7 +60,7 @@
     }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     input[type="text"], input[type="number"], select {
-      background: #0f172a; border: 1px solid var(--border); color: var(--text);
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
       padding: 9px 12px; border-radius: 8px; font-size: 14px; outline: none;
     }
     input:focus, select:focus { border-color: var(--accent); }
@@ -51,7 +70,7 @@
     }
     button.primary:hover { background: var(--accent-hover); }
     button.secondary {
-      background: #334155; color: var(--text); border: none; padding: 9px 14px;
+      background: var(--sec-bg); color: var(--text); border: none; padding: 9px 14px;
       border-radius: 8px; cursor: pointer; font-size: 14px;
     }
     button.danger {
@@ -71,21 +90,21 @@
     }
     .vol-item {
       display: flex; align-items: center; gap: 8px; padding: 8px 10px;
-      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
       cursor: pointer; font-size: 13px;
     }
     .vol-item:hover { border-color: var(--accent); }
     .progress-bar-wrap {
-      height: 10px; background: #0f172a; border-radius: 999px; overflow: hidden; margin: 10px 0;
+      height: 10px; background: var(--surface); border-radius: 999px; overflow: hidden; margin: 10px 0;
     }
     .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s; }
     .log-box {
-      background: #020617; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--log-bg); border: 1px solid var(--border); border-radius: 8px;
       padding: 12px; height: 260px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12.5px;
     }
-    .log-info { color: #93c5fd; }
-    .log-warning { color: #fde047; }
-    .log-error { color: #fca5a5; }
+    .log-info { color: var(--log-info); }
+    .log-warning { color: var(--log-warn); }
+    .log-error { color: var(--log-err); }
     table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
@@ -223,6 +242,7 @@
       <button class="tab-btn" id="tabBtn-cache" onclick="switchTab('cache')">本地缓存 / 续传</button>
       <button class="tab-btn" id="tabBtn-shelf" onclick="switchTab('shelf')">我的书架</button>
       <button class="tab-btn" id="tabBtn-settings" onclick="switchTab('settings')">设置</button>
+      <button class="tab-btn" id="btnThemeToggle" onclick="toggleTheme()" title="切换明暗主题">☀️</button>
     </div>
   </header>
 
@@ -426,13 +446,17 @@
       document.getElementById('catTitle').textContent = data.title;
       document.getElementById('catMeta').textContent = `${data.author} · ${data.publisher || ''} · 共 ${data.volumes.length} 卷`;
       currentVols = data.volumes;
+      const doneSet = new Set(data.downloaded_volumes || []);
       const grid = document.getElementById('volGrid');
       grid.innerHTML = '';
       data.volumes.forEach(v => {
         const el = document.createElement('label');
         el.className = 'vol-item';
+        const doneBadge = doneSet.has(v.volume_index)
+          ? ' <span class="badge badge-done" style="font-size:11px;padding:1px 6px;">已下</span>'
+          : '';
         el.innerHTML = `<input type="checkbox" value="${v.volume_index}" onchange="syncVolSpec()" />
-          <span><strong>[${v.volume_index}]</strong> ${escapeHtml(v.volume_name)} <span class="subtitle">(${v.chapter_count}章)</span></span>`;
+          <span><strong>[${v.volume_index}]</strong> ${escapeHtml(v.volume_name)} <span class="subtitle">(${v.chapter_count}章)</span>${doneBadge}</span>`;
         grid.appendChild(el);
       });
       document.getElementById('catalogBox').classList.remove('hidden');
@@ -541,6 +565,19 @@
       const pct = p.total > 0 ? Math.round((p.current / p.total) * 100) : 0;
       document.getElementById('progCount').textContent = p.total ? `${p.current}/${p.total} (${pct}%)` : '';
       document.getElementById('progBar').style.width = pct + '%';
+
+      // Live browser tab title with progress / status
+      if (st.paused_message) {
+        document.title = '[需验证] 哔哩轻小说下载器';
+      } else if (isPaused) {
+        document.title = '[已暂停] 哔哩轻小说下载器';
+      } else if (st.running && p.total > 0) {
+        document.title = `[${pct}% ${p.current}/${p.total}] 哔哩轻小说下载器`;
+      } else if (st.running) {
+        document.title = '[下载中] 哔哩轻小说下载器';
+      } else {
+        document.title = '哔哩轻小说 EPUB 下载器';
+      }
 
       const logBox = document.getElementById('logBox');
       const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
@@ -873,6 +910,33 @@
   function escapeHtml(str) {
     return String(str).replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
   }
+
+  function applyTheme(theme) {
+    const isLight = theme === 'light';
+    document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
+    const btn = document.getElementById('btnThemeToggle');
+    if (btn) btn.textContent = isLight ? '🌙' : '☀️';
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    const next = cur === 'light' ? 'dark' : 'light';
+    localStorage.setItem('bilinovel_theme', next);
+    applyTheme(next);
+  }
+
+  applyTheme(localStorage.getItem('bilinovel_theme') || 'dark');
+
+  // Enter-key shortcuts
+  document.getElementById('bookId').addEventListener('keydown', e => {
+    if (e.key === 'Enter') queryCatalog();
+  });
+  document.getElementById('volSpec').addEventListener('keydown', e => {
+    if (e.key === 'Enter') startDownload();
+  });
+  document.getElementById('shelfBookId').addEventListener('keydown', e => {
+    if (e.key === 'Enter') addBookToShelf();
+  });
 
   setInterval(pollState, 1200);
   pollState();

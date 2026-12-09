@@ -52,6 +52,17 @@ class TaskManager:
         self.current_job: dict[str, str] | None = None
         self.pending_queue: deque[dict[str, str]] = deque()
         self._scraper_lock = asyncio.Lock()
+        self._notify_cb = None
+
+    def set_notify_callback(self, cb) -> None:
+        self._notify_cb = cb
+
+    def _notify(self, title: str, message: str) -> None:
+        if self._notify_cb:
+            try:
+                self._notify_cb(title, message)
+            except Exception:
+                pass
 
     def add_log(self, level: str, message: str) -> None:
         self.logs.append({"ts": time.strftime("%H:%M:%S"), "level": level, "message": message})
@@ -61,6 +72,7 @@ class TaskManager:
 
     async def pause_for_human(self, message: str) -> None:
         self.paused_message = message
+        self._notify("需要人工验证", "检测到站点验证，请在 Edge 窗口中完成后点「继续下载」。")
         self.human_resume_event.clear()
         await self.human_resume_event.wait()
         self.paused_message = None
@@ -121,6 +133,13 @@ class TaskManager:
             )
             try:
                 cat = await scraper.fetch_catalog(book_id)
+                done_vols: set[int] = set()
+                shelf_book = self.bookshelf.get_book(book_id)
+                if shelf_book:
+                    done_vols.update(int(v) for v in shelf_book.get("downloaded_volumes", []))
+                for r in self.store.list_cached_volumes():
+                    if str(r["book_id"]) == str(book_id) and r["status"] == "done":
+                        done_vols.add(int(r["volume_index"]))
                 return {
                     "book_id": cat.book_id,
                     "title": cat.title,
@@ -129,6 +148,7 @@ class TaskManager:
                     "brief": cat.brief,
                     "tags": cat.tags,
                     "cover_url": cat.cover_url,
+                    "downloaded_volumes": sorted(done_vols),
                     "volumes": [
                         {
                             "volume_index": v.volume_index,
@@ -238,6 +258,11 @@ class TaskManager:
                         except Exception as job_err:
                             self.add_log("error", f"队列任务失败 (书号 {b_id}, 卷号 {v_spec}): {job_err}")
                     self.add_log("info", "队列任务已全部结束。")
+                    if not self.cancel_event.is_set() and self.reports:
+                        ok_cnt = sum(1 for r in self.reports if r["is_complete"])
+                        fail_cnt = len(self.reports) - ok_cnt
+                        summary = f"成功打包 {ok_cnt} 卷" + (f"，{fail_cnt} 卷有失败项" if fail_cnt else "，全部校验通过！")
+                        self._notify("哔哩轻小说下载完成", summary)
                 except Exception as e:
                     self.add_log("error", f"任务异常终止: {e}")
                 finally:

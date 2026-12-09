@@ -132,6 +132,18 @@ def _run_web_with_tray() -> int:
             pystray.MenuItem("退出程序", on_quit),
         )
         tray = pystray.Icon("bilinovel-downloader", icon_img, "哔哩轻小说 EPUB 下载器", menu)
+        try:
+            from web import manager as task_manager
+
+            def _tray_notify(title: str, message: str) -> None:
+                try:
+                    tray.notify(message, title)
+                except Exception:
+                    pass
+
+            task_manager.set_notify_callback(_tray_notify)
+        except Exception:
+            pass
         tray.run()
     except Exception:
         # Fallback if system tray is unavailable
