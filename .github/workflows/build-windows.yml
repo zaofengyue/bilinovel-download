@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release 标签名（留空或 latest 则更新 Latest Build，填 v1.0.0 则发布对应版本）"
+        description: "Release 版本号（留空则自动递增如 v1.0.0 -> v1.0.1，填写则按填写发布）"
         required: false
-        default: "latest"
+        default: ""
 
 permissions:
   contents: write
@@ -19,6 +19,41 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release tag
+        id: version
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $inputTag = "${{ inputs.release_tag }}".Trim()
+            if ($inputTag -ne "") {
+              $tag = $inputTag
+            } else {
+              git fetch --tags --force
+              $tags = git tag -l "v*"
+              $best = $null
+              foreach ($t in $tags) {
+                if ($t -match '^v(\d+)\.(\d+)\.(\d+)$') {
+                  $ver = [Version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+                  if ($null -eq $best -or $ver -gt $best) {
+                    $best = $ver
+                  }
+                }
+              }
+              if ($null -eq $best) {
+                $tag = "v1.0.0"
+              } else {
+                $tag = "v$($best.Major).$($best.Minor).$($best.Build + 1)"
+              }
+            }
+          }
+          Write-Host "Resolved release tag: $tag"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -75,20 +110,11 @@ jobs:
           Remove-Item -Path "dist\bilinovel-downloader\download" -Recurse -Force -ErrorAction SilentlyContinue
           Compress-Archive -Path "dist\bilinovel-downloader" -DestinationPath "dist\bilinovel-downloader-windows.zip" -Force
 
-      - name: Publish rolling Latest Release (manual run with latest)
-        if: github.event_name == 'workflow_dispatch' && (inputs.release_tag == '' || inputs.release_tag == 'latest')
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: Latest Build
-          body: 自动构建的最新 Windows 绿色压缩包（解压即用，基于提交 `${{ github.sha }}`）。
-          prerelease: true
-          files: dist/bilinovel-downloader-windows.zip
-
-      - name: Create Versioned GitHub Release (tag push or manual version)
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.release_tag != 'latest')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.tag }}
           files: dist/bilinovel-downloader-windows.zip
           generate_release_notes: true
+          make_latest: true
