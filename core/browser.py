@@ -348,28 +348,18 @@ class BrowserSession:
             self._page_pool.put_nowait(page)
 
     async def fetch_binary_via_browser(self, url: str) -> bytes:
-        """Fallback: fetch an image binary inside the browser context if httpx gets 403."""
+        """Fallback: fetch an image binary via Playwright's APIRequestContext (shares browser cookies, bypasses CORS)."""
         await self.start()
-        assert self._page_pool is not None
-        page = await self._page_pool.get()
-        try:
-            b64: str = await page.evaluate(
-                """
-                async (imgUrl) => {
-                    const resp = await fetch(imgUrl, { credentials: 'include' });
-                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                    const buf = await resp.arrayBuffer();
-                    const bytes = new Uint8Array(buf);
-                    let binary = '';
-                    const chunk = 0x8000;
-                    for (let i = 0; i < bytes.length; i += chunk) {
-                        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-                    }
-                    return btoa(binary);
-                }
-                """,
-                url,
-            )
-            return base64.b64decode(b64)
-        finally:
-            self._page_pool.put_nowait(page)
+        assert self._context is not None
+        headers = {
+            "Referer": self.config.normalized_origin() + "/",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        resp = await self._context.request.get(
+            url,
+            headers=headers,
+            timeout=max(30000, int(self.config.image_timeout_sec * 1000)),
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Playwright request HTTP {resp.status}")
+        return await resp.body()

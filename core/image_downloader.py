@@ -122,72 +122,139 @@ class ImageDownloader:
             headers["Cookie"] = cookie_str
 
         img_dir = self.store.images_dir(book_id, volume_index)
-        sem = asyncio.Semaphore(max(1, int(self.config.image_concurrency)))
-        failed_count = 0
         progress_lock = asyncio.Lock()
 
-        async with httpx.AsyncClient(
-            headers=headers,
-            timeout=httpx.Timeout(self.config.image_timeout_sec),
-            follow_redirects=True,
-            http2=True,
-        ) as client:
+        async def _run_pass(
+            items: list[ImageRecord],
+            concurrency: int,
+            prefer_browser_first: bool = False,
+        ) -> list[ImageRecord]:
+            nonlocal done_count
+            still_failed: list[ImageRecord] = []
+            sem = asyncio.Semaphore(max(1, concurrency))
+            read_timeout = max(45.0, float(self.config.image_timeout_sec))
+            timeout = httpx.Timeout(connect=15.0, read=read_timeout, write=15.0, pool=15.0)
+            limits = httpx.Limits(max_connections=max(4, concurrency * 2), max_keepalive_connections=max(2, concurrency))
 
-            async def _worker(rec: ImageRecord) -> None:
-                nonlocal done_count, failed_count
-                if pause_event is not None:
-                    await pause_event.wait()
-                if cancel_event and cancel_event.is_set():
-                    return
-                async with sem:
+            async with httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout,
+                limits=limits,
+                follow_redirects=True,
+                http2=False,
+            ) as client:
+
+                async def _worker(rec: ImageRecord) -> None:
+                    nonlocal done_count
                     if pause_event is not None:
                         await pause_event.wait()
                     if cancel_event and cancel_event.is_set():
                         return
-                    try:
-                        raw = await self._fetch_with_retries(client, rec.url)
-                        final_bytes, ext, mime, w, h = validate_and_normalize_image(raw)
-                        dest = img_dir / f"{rec.image_key}{ext}"
-                        atomic_write_bytes(dest, final_bytes)
-                        self.store.mark_image_done(book_id, volume_index, rec.image_key, str(dest), mime, w, h)
-                        async with progress_lock:
-                            done_count += 1
-                            if on_progress:
-                                on_progress(done_count, total)
-                    except Exception as e:
-                        self.store.mark_image_failed(book_id, volume_index, rec.image_key, str(e))
-                        self._log("error", f"插图 [{rec.image_key}] 下载/校验失败: {rec.url} -> {e}")
-                        async with progress_lock:
-                            failed_count += 1
+                    async with sem:
+                        if pause_event is not None:
+                            await pause_event.wait()
+                        if cancel_event and cancel_event.is_set():
+                            return
+                        # Slight jitter avoids burst 429 / connection resets on image CDN
+                        await asyncio.sleep(random.uniform(0.15, 0.45))
+                        try:
+                            final_bytes, ext, mime, w, h = await self._fetch_and_validate_with_retries(
+                                client, rec.url, prefer_browser_first=prefer_browser_first
+                            )
+                            dest = img_dir / f"{rec.image_key}{ext}"
+                            atomic_write_bytes(dest, final_bytes)
+                            self.store.mark_image_done(book_id, volume_index, rec.image_key, str(dest), mime, w, h)
+                            async with progress_lock:
+                                done_count += 1
+                                if on_progress:
+                                    on_progress(done_count, total)
+                        except Exception as e:
+                            self.store.mark_image_failed(book_id, volume_index, rec.image_key, str(e))
+                            self._log("warning", f"插图 [{rec.image_key}] 本轮下载失败: {rec.url} -> {e}")
+                            async with progress_lock:
+                                still_failed.append(rec)
 
-            await asyncio.gather(*(_worker(rec) for rec in todo))
+                await asyncio.gather(*(_worker(rec) for rec in items))
+            return still_failed
 
-        return done_count, failed_count
+        # Round 1: normal concurrent pass
+        failed_items = await _run_pass(todo, concurrency=max(1, int(self.config.image_concurrency)))
 
-    async def _fetch_with_retries(self, client: httpx.AsyncClient, url: str) -> bytes:
-        candidate_urls = [url]
-        # If CDN host is an older readpai subdomain (img1/img2), also add img3.readpai.com fallback
+        # Automatic calm recovery rounds (serial, with cooldown + browser network fallback)
+        for recovery_round in range(1, 3):
+            if not failed_items or (cancel_event and cancel_event.is_set()):
+                break
+            cooldown = 3.5 * recovery_round
+            self._log(
+                "warning",
+                f"有 {len(failed_items)} 张插图下载失败，等待 {cooldown:.1f}s 后自动进行第 {recovery_round} 轮单并发补救重试...",
+            )
+            await asyncio.sleep(cooldown)
+            if pause_event is not None:
+                await pause_event.wait()
+            if cancel_event and cancel_event.is_set():
+                break
+            failed_items = await _run_pass(
+                failed_items,
+                concurrency=1,
+                prefer_browser_first=(recovery_round >= 2),
+            )
+
+        for rec in failed_items:
+            self._log("error", f"插图 [{rec.image_key}] 经多轮重试与补救后仍失败: {rec.url}")
+
+        return done_count, len(failed_items)
+
+    def _candidate_urls(self, url: str) -> list[str]:
+        candidates = [url]
         m = re.match(r"^https?://img\d*\.readpai\.com(/.*)$", url, flags=re.IGNORECASE)
         if m:
             alt = f"{IMG_CDN_FALLBACK_HOST}{m.group(1)}"
             if alt != url:
-                candidate_urls.append(alt)
+                candidates.append(alt)
+        return candidates
 
+    async def _fetch_and_validate_with_retries(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        prefer_browser_first: bool = False,
+    ) -> tuple[bytes, str, str, int, int]:
+        """Fetch AND strictly validate image inside the retry loop so truncated/corrupt images are retried."""
+        candidate_urls = self._candidate_urls(url)
         last_err: Exception | None = None
+
+        async def _try_browser() -> tuple[bytes, str, str, int, int]:
+            nonlocal last_err
+            for target_url in candidate_urls:
+                try:
+                    raw = await self.browser.fetch_binary_via_browser(target_url)
+                    return validate_and_normalize_image(raw)
+                except Exception as e:
+                    last_err = e
+                    await asyncio.sleep(random.uniform(0.5, 1.2))
+            raise RuntimeError(f"浏览器网络栈拉取失败: {last_err}")
+
+        if prefer_browser_first:
+            try:
+                return await _try_browser()
+            except Exception:
+                pass
+
         for target_url in candidate_urls:
             for attempt in range(1, self.config.max_retries + 1):
                 try:
                     resp = await client.get(target_url)
                     resp.raise_for_status()
-                    return resp.content
+                    return validate_and_normalize_image(resp.content)
                 except Exception as e:
                     last_err = e
-                    backoff = min(10.0, (1.5 ** (attempt - 1)) + random.uniform(0.2, 0.8))
+                    backoff = min(10.0, (1.5 ** (attempt - 1)) + random.uniform(0.3, 0.9))
                     await asyncio.sleep(backoff)
 
-        # Fallback: try fetching inside browser context (useful if CDN enforces strict TLS/cookie checks)
+        # Fallback: fetch via Playwright's APIRequestContext (shares cookies, no CORS block)
         try:
-            self._log("warning", f"httpx 下载图片失败，尝试浏览器回退拉取: {url}")
-            return await self.browser.fetch_binary_via_browser(url)
+            self._log("warning", f"httpx 下载/校验图片失败，尝试浏览器网络栈回退拉取: {url}")
+            return await _try_browser()
         except Exception as fallback_err:
             raise RuntimeError(f"httpx 失败 ({last_err}) 且浏览器回退失败 ({fallback_err})")
