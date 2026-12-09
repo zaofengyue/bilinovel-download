@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup, Comment, NavigableString
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 try:
     import lxml  # noqa: F401
@@ -20,11 +20,14 @@ from .config import BASE_DIR, RESOURCE_DIR
 DEFAULT_SITE_ORIGIN = "https://www.linovelib.com"
 IMG_CDN_FALLBACK_HOST = "https://img3.readpai.com"
 
-CHINESE_PUNCTUATION = (
-    "，。！？、；：“”‘’（）《》〈〉【】『』〖〗…—～＋－＝×÷·「」〘〙〚〛.,!?;:'\"()- "
+CHINESE_PUNCTUATION = set(
+    "，。！？、；：“”‘’（）《》〈〉【】『』〖〗…—～＋－＝×÷·「」〘〙〚〛.,!?;:'\"()- \t\r\n"
 )
 
-NOTICE_MARKER = "————————————以下为告示，读者请无视——————————————"
+NOTICE_MARKERS = (
+    "以下为告示，读者请无视",
+    "以下為告示，讀者請無視",
+)
 
 # Known truncation / anti-scrape placeholder strings indicating incomplete chapter content
 TRUNCATION_MARKERS = (
@@ -34,13 +37,20 @@ TRUNCATION_MARKERS = (
     "請刷新或更換瀏覽器",
 )
 
+# XML 1.0 illegal control characters (must be stripped to guarantee well-formed XHTML)
+ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
 
 class TruncatedContentError(ValueError):
     """Raised when a chapter page contains site truncation/load-failure placeholder text."""
 
 
-def _load_rubbish_secret_map() -> dict[str, str]:
-    """Load the woff2 Private Use Area mapping table from bundled resources, local core/, or sibling backend/."""
+def strip_illegal_xml_chars(text: str) -> str:
+    return ILLEGAL_XML_CHARS_RE.sub("", text)
+
+
+def _load_rubbish_secret_data() -> tuple[dict[str, str], set[str]]:
+    """Load the woff2 PUA mapping table and zero-width blank decoy set."""
     candidates = [
         RESOURCE_DIR / "rubbish_secret_map.py",
         RESOURCE_DIR / "core" / "rubbish_secret_map.py",
@@ -55,12 +65,14 @@ def _load_rubbish_secret_map() -> dict[str, str]:
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 mapping = getattr(mod, "rubbish_secret_map", None)
+                blanks = getattr(mod, "blank_list", None)
                 if isinstance(mapping, dict):
-                    return mapping
-    return {}
+                    blank_set = set(blanks) if isinstance(blanks, (list, set, tuple)) else set()
+                    return mapping, blank_set
+    return {}, set()
 
 
-RUBBISH_SECRET_MAP: dict[str, str] = _load_rubbish_secret_map()
+RUBBISH_SECRET_MAP, RUBBISH_BLANK_SET = _load_rubbish_secret_data()
 
 
 @dataclass
@@ -85,7 +97,10 @@ def normalize_image_url(raw_src: str, site_origin: str = DEFAULT_SITE_ORIGIN) ->
 
 
 def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:
-    """Restore woff2-obfuscated PUA characters and report any unmapped PUA codepoints."""
+    """
+    Restore woff2-obfuscated PUA characters and filter out zero-width decoy Chinese characters
+    that read.woff2 renders as invisible blanks.
+    """
     out: list[str] = []
     unmapped: set[str] = set()
     for ch in text:
@@ -95,6 +110,14 @@ def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:
         elif 0xE000 <= code <= 0xF8FF:
             unmapped.add(f"U+{code:04X}")
             out.append(ch)
+        elif ch in RUBBISH_BLANK_SET:
+            # Zero-width decoy character defined in read.woff2 — drop cleanly
+            continue
+        elif ch in CHINESE_PUNCTUATION or (0x20 <= code <= 0x7E):
+            out.append(ch)
+        elif 0x4E00 <= code <= 0x9FFF:
+            # Unmapped CJK ideograph inside a read.woff2 obfuscated paragraph is a zero-width decoy
+            continue
         else:
             out.append(ch)
     warnings: list[str] = []
@@ -102,6 +125,57 @@ def restore_woff2_paragraph(text: str) -> tuple[str, list[str]]:
         sample = ", ".join(sorted(unmapped)[:8])
         warnings.append(f"检测到未映射的混淆字体字符 ({len(unmapped)} 种): {sample}")
     return "".join(out), warnings
+
+
+def _strip_notice_in_dom(container: Tag) -> None:
+    """Remove the trailing notice block and all subsequent siblings at the DOM level (never truncating tags)."""
+    for node in list(container.descendants):
+        if type(node) is NavigableString:
+            txt = str(node)
+            if any(marker in txt for marker in NOTICE_MARKERS):
+                # Walk up to direct child of container so we cleanly remove the whole notice element & siblings after it
+                top = node
+                while top.parent is not None and top.parent is not container:
+                    top = top.parent
+                if top.parent is container:
+                    for sib in list(top.find_next_siblings()):
+                        sib.extract()
+                    top.extract()
+                else:
+                    # Direct text node inside container
+                    idx = min((txt.find(m) for m in NOTICE_MARKERS if m in txt), default=-1)
+                    if idx >= 0:
+                        prefix = txt[:idx]
+                        for sib in list(node.find_next_siblings()):
+                            sib.extract()
+                        if prefix.strip():
+                            node.replace_with(prefix)
+                        else:
+                            node.extract()
+                break
+
+    # Remove trailing <br/> or empty text nodes left right before the notice
+    while container.contents:
+        last = container.contents[-1]
+        if type(last) is NavigableString and not str(last).strip():
+            last.extract()
+        elif isinstance(last, Tag) and last.name == "br":
+            last.decompose()
+        else:
+            break
+
+
+def _is_sole_image_parent(parent: Tag, img: Tag) -> bool:
+    """Return True if parent (<p> or <div>) contains only this <img> and whitespace."""
+    if parent.name not in ("p", "span", "div") or parent.get("id") == "TextContent":
+        return False
+    for child in parent.contents:
+        if child is img:
+            continue
+        if type(child) is NavigableString and not str(child).strip():
+            continue
+        return False
+    return True
 
 
 def clean_chapter_page_html(
@@ -112,17 +186,19 @@ def clean_chapter_page_html(
     site_origin: str = DEFAULT_SITE_ORIGIN,
 ) -> CleanedPage:
     """
-    Clean the inner HTML of #TextContent (already stripped of position:absolute decoy nodes in browser JS).
-    Replaces <img> tags with deterministic local placeholders `{{IMG:key}}` so EPUB builder can resolve
-    real file extensions after image verification.
+    Clean #TextContent HTML into well-formed XHTML 1.1 fragment:
+    - Strips ads, scripts, comments, illegal XML control chars, and trailing notice block at DOM level.
+    - Restores woff2 obfuscated paragraphs AFTER stripping notice block, removing zero-width decoy chars.
+    - Avoids nesting block <div class="illus"> inside <p> to maintain strict XHTML 1.1 compliance.
     """
     warnings: list[str] = []
     image_urls: list[str] = []
 
-    soup = BeautifulSoup(text_content_html, HTML_PARSER)
+    sanitized_input = strip_illegal_xml_chars(text_content_html)
+    soup = BeautifulSoup(sanitized_input, HTML_PARSER)
     container = soup.find("div", id="TextContent") or soup.body or soup
 
-    # Remove known noise/ad containers
+    # 1. Remove known noise/ad containers
     for sel in [
         "#show-more-images",
         "#hidden-images",
@@ -136,25 +212,48 @@ def clean_chapter_page_html(
         for node in container.select(sel):
             node.decompose()
 
-    # Remove anti-scrape custom <p123> warning tags
+    # 2. Remove anti-scrape custom <p123> warning tags
     for tag in list(container.find_all(re.compile(r"^p\d+$"))):
         tag.decompose()
 
-    # Remove HTML comments
+    # 3. Remove HTML comments
     for comment in container.find_all(string=lambda s: isinstance(s, Comment)):
         comment.extract()
 
-    # Strip data-* attributes on <p>
+    # 4. Strip trailing notice block in DOM BEFORE woff2 restoration (fixes P0-1 & P0-2)
+    _strip_notice_in_dom(container)
+
+    # 5. Restore woff2 obfuscated paragraphs (prefer browser-marked data-woff2="1", fallback to any <p> with PUA)
+    if has_woff2:
+        p_tags = container.find_all("p")
+        for p in p_tags:
+            is_marked = p.get("data-woff2") == "1"
+            p_text = p.get_text()
+            has_pua = any(0xE000 <= ord(c) <= 0xF8FF for c in p_text)
+            if is_marked or has_pua:
+                for node in list(p.descendants):
+                    if type(node) is NavigableString:
+                        txt = str(node)
+                        if txt.strip():
+                            restored, p_warnings = restore_woff2_paragraph(txt)
+                            node.replace_with(restored)
+                            warnings.extend(p_warnings)
+
+    # 6. Strip data-* attributes on <p>
     for p in container.find_all("p"):
         for attr in [k for k in list(p.attrs.keys()) if k.startswith("data-")]:
             del p[attr]
 
-    # Process images
-    for img in container.find_all("img"):
+    # 7. Process images (prevent <p><div class="illus">...</div></p> XHTML 1.1 violation)
+    for img in list(container.find_all("img")):
         raw_src = img.get("data-src") or img.get("src") or ""
         img_url = normalize_image_url(str(raw_src), site_origin=site_origin)
+        parent = img.parent if isinstance(img.parent, Tag) else None
         if not img_url:
-            img.decompose()
+            if parent and _is_sole_image_parent(parent, img):
+                parent.decompose()
+            else:
+                img.decompose()
             continue
 
         img_key = register_image(img_url)
@@ -162,38 +261,33 @@ def clean_chapter_page_html(
 
         if is_cover_first_image and img_key == "000":
             # First image in color/illustration chapter is treated as volume cover
-            img.decompose()
+            if parent and _is_sole_image_parent(parent, img):
+                parent.decompose()
+            else:
+                img.decompose()
         else:
             placeholder = soup.new_tag("img", attrs={"alt": img_key, "src": f"{{{{IMG:{img_key}}}}}"})
-            wrapper = soup.new_tag("div", attrs={"class": "illus"})
-            wrapper.append(placeholder)
-            img.replace_with(wrapper)
+            if parent and _is_sole_image_parent(parent, img):
+                wrapper = soup.new_tag("div", attrs={"class": "illus"})
+                wrapper.append(placeholder)
+                parent.replace_with(wrapper)
+            elif parent and parent.name == "p":
+                # Inline image inside text paragraph: use <span> to keep XHTML 1.1 valid
+                wrapper = soup.new_tag("span", attrs={"class": "illus"})
+                wrapper.append(placeholder)
+                img.replace_with(wrapper)
+            else:
+                wrapper = soup.new_tag("div", attrs={"class": "illus"})
+                wrapper.append(placeholder)
+                img.replace_with(wrapper)
 
-    # Restore woff2 obfuscated paragraphs if present (text nodes only, preserving <br/> and <img>)
-    if has_woff2:
-        p_tags = container.find_all("p")
-        for p in reversed(p_tags[-10:]):
-            for node in list(p.descendants):
-                if type(node) is NavigableString:
-                    txt = str(node)
-                    if any(0xE000 <= ord(c) <= 0xF8FF for c in txt):
-                        restored, p_warnings = restore_woff2_paragraph(txt)
-                        node.replace_with(restored)
-                        warnings.extend(p_warnings)
+    # 8. Serialize cleanly and enforce XHTML self-closing void tags (<br/>, <hr/>, <img .../>)
+    inner_html = strip_illegal_xml_chars(container.decode_contents()).strip()
+    inner_html = re.sub(r"<br\s*>", "<br/>", inner_html, flags=re.IGNORECASE)
+    inner_html = re.sub(r"<hr\s*>", "<hr/>", inner_html, flags=re.IGNORECASE)
+    inner_html = re.sub(r"<img([^>]*?)(?<!/)>", r"<img\1/>", inner_html, flags=re.IGNORECASE)
 
-    # Serialize inner HTML
-    inner_html = container.decode_contents()
-
-    # Strip trailing notice block if present
-    notice_idx = inner_html.find(NOTICE_MARKER)
-    if notice_idx != -1:
-        inner_html = inner_html[:notice_idx]
-        # Clean trailing <br/> tags before the notice
-        inner_html = re.sub(r"(?:<br\s*/?>\s*)+$", "", inner_html, flags=re.IGNORECASE)
-
-    inner_html = inner_html.strip()
-
-    # Sanity check: reject truncated/load-failure disguised content immediately
+    # 9. Sanity check: reject truncated/load-failure disguised content immediately
     plain_text = BeautifulSoup(inner_html, HTML_PARSER).get_text(strip=True)
     for marker in TRUNCATION_MARKERS:
         if marker in plain_text:

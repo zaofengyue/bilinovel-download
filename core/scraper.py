@@ -244,13 +244,14 @@ class BiliNovelScraper:
         chap_titles = [c[0] for c in vol.chapters]
         chap_urls = [c[1] for c in vol.chapters]
 
-        # Determine illustration/color chapter title
+        # Determine illustration/color chapter title (supports Simplified & Traditional Chinese)
         if color_chapter_title is None:
-            if "插图" in chap_titles:
-                color_chapter_title = "插图"
+            exact_names = ("插图", "插圖", "彩页", "彩頁")
+            matched_exact = next((t for t in chap_titles if t in exact_names), None)
+            if matched_exact:
+                color_chapter_title = matched_exact
             else:
-                # Auto-detect common illustration chapter names
-                matched = next((t for t in chap_titles if "插图" in t or "彩页" in t), "")
+                matched = next((t for t in chap_titles if any(k in t for k in exact_names)), "")
                 color_chapter_title = matched
 
         self.store.upsert_volume(
@@ -481,6 +482,8 @@ class BiliNovelScraper:
             snap = await self.browser.fetch_chapter_page(chap_urls[i + 1])
             if snap.prev_href and not _is_broken_url(snap.prev_href):
                 fixed = urljoin(self.origin, snap.prev_href)
+                # Normalize paginated suffix (e.g. 12345_3.html -> 12345.html) so previous chapter starts at page 1
+                fixed = re.sub(r"_\d+(?=\.html$)", "", fixed)
                 chap_urls[i] = fixed
                 self.store.ensure_chapter(book_id, volume_index, i, chap_titles[i], fixed)
                 self._log("info", f"反向修复章节链接成功: {chap_titles[i]} -> {fixed}")
@@ -539,9 +542,9 @@ class BiliNovelScraper:
             for w in cleaned.warnings:
                 warnings.append(f"{title} 第{page_no}页: {w}")
 
-            # Check if next paginated page (e.g. xxx_2.html) exists in page links (domain-independent)
+            # Check if next paginated page (e.g. xxx_2.html) exists in page links (exact path match)
             expected_next_path = re.sub(r"\.html$", f"_{page_no + 1}.html", urlparse(start_url).path)
-            if any(expected_next_path in link for link in snap.page_links):
+            if any(urlparse(urljoin(current_url, link)).path == expected_next_path for link in snap.page_links):
                 page_no += 1
                 current_url = urljoin(self.origin, expected_next_path)
             else:

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 
@@ -15,13 +17,15 @@ from core.config import AppConfig, BASE_DIR, RESOURCE_DIR
 
 
 def _ensure_safe_stdio() -> None:
-    """In PyInstaller --noconsole mode, sys.stdout/stderr are None; redirect to app.log safely."""
+    """In PyInstaller --noconsole mode, sys.stdout/stderr are None; share a single app.log handle safely."""
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     log_path = BASE_DIR / "app.log"
-    if sys.stdout is None:
-        sys.stdout = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
-    if sys.stderr is None:
-        sys.stderr = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+    if sys.stdout is None or sys.stderr is None:
+        log_fh = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_fh
+        if sys.stderr is None:
+            sys.stderr = log_fh
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
@@ -64,12 +68,27 @@ def _run_smoke_test() -> int:
     return 0
 
 
-def _is_port_in_use(host: str, port: int) -> bool:
+def _is_own_instance_running(host: str, port: int) -> bool:
+    """Verify that the service listening on host:port is actually our downloader (not an unrelated app)."""
     try:
-        with socket.create_connection((host, port), timeout=0.4):
-            return True
-    except OSError:
-        return False
+        with urllib.request.urlopen(f"http://{host}:{port}/api/tasks/state", timeout=0.6) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return isinstance(payload, dict) and "pending_queue" in payload and "running" in payload
+    except Exception:
+        pass
+    return False
+
+
+def _pick_available_port(host: str, preferred_port: int) -> int:
+    for p in range(preferred_port, preferred_port + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, p))
+                return p
+            except OSError:
+                continue
+    return preferred_port
 
 
 def _run_web_with_tray() -> int:
@@ -79,17 +98,19 @@ def _run_web_with_tray() -> int:
 
     cfg = AppConfig.load()
     cfg.ensure_dirs()
-    url = f"http://{cfg.web_host}:{cfg.web_port}"
 
-    # Single-instance guard: if already running, just open the existing Web UI and exit cleanly
-    if _is_port_in_use(cfg.web_host, cfg.web_port):
-        webbrowser.open(url)
+    # Single-instance guard: only reuse if our own app is actually running on that port
+    if _is_own_instance_running(cfg.web_host, cfg.web_port):
+        webbrowser.open(f"http://{cfg.web_host}:{cfg.web_port}")
         return 0
+
+    port = _pick_available_port(cfg.web_host, cfg.web_port)
+    url = f"http://{cfg.web_host}:{port}"
 
     uv_config = uvicorn.Config(
         web_app,
         host=cfg.web_host,
-        port=cfg.web_port,
+        port=port,
         reload=False,
         log_config=None,
     )

@@ -54,8 +54,13 @@ def validate_and_normalize_image(raw_bytes: bytes) -> tuple[bytes, str, str, int
             ext, mime = EPUB_NATIVE_FORMATS[fmt]
             return raw_bytes, ext, mime, width, height
 
-        # Convert WEBP / AVIF / etc. to JPEG
-        rgb = img.convert("RGB")
+        # Convert WEBP / AVIF / etc. to JPEG (composite alpha onto white background so transparency never turns black)
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+        else:
+            rgb = img.convert("RGB")
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=92, optimize=True)
         return buf.getvalue(), ".jpg", "image/jpeg", width, height

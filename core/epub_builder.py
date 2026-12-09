@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup, NavigableString
 
 from .config import sanitize_filename
 from .storage import ChapterRecord, ImageRecord, StateStore
-from .text_cleaner import HTML_PARSER
+from .text_cleaner import HTML_PARSER, strip_illegal_xml_chars
 
 VALID_CONVERT_MODES = ("none", "t2s", "tw2sp", "s2t")
 _OPENCC_CACHE: dict[str, object] = {}
@@ -86,8 +86,21 @@ class EpubBuildResult:
     verified: bool
 
 
+def _normalize_xhtml_fragment(fragment_html: str) -> str:
+    """Guarantee well-formed XHTML fragment (strip illegal XML chars, close void tags)."""
+    cleaned = strip_illegal_xml_chars(fragment_html)
+    soup = BeautifulSoup(cleaned, HTML_PARSER)
+    body = soup.body or soup
+    out = body.decode_contents()
+    out = re.sub(r"<br\s*>", "<br/>", out, flags=re.IGNORECASE)
+    out = re.sub(r"<hr\s*>", "<hr/>", out, flags=re.IGNORECASE)
+    out = re.sub(r"<img([^>]*?)(?<!/)>", r"<img\1/>", out, flags=re.IGNORECASE)
+    return out
+
+
 def _wrap_xhtml(title: str, body_html: str) -> str:
-    safe_title = html.escape(title, quote=True)
+    safe_title = html.escape(strip_illegal_xml_chars(title), quote=True)
+    safe_body = _normalize_xhtml_fragment(body_html)
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
@@ -99,7 +112,7 @@ def _wrap_xhtml(title: str, body_html: str) -> str:
         "</head>\n"
         "<body>\n"
         f"  <h1>{safe_title}</h1>\n"
-        f"{body_html}\n"
+        f"{safe_body}\n"
         "</body>\n"
         "</html>\n"
     )
@@ -272,6 +285,14 @@ def verify_epub(epub_path: Path) -> None:
             if full_member not in names:
                 raise ValueError(f"manifest 引用了不存在的文件: {full_member}")
 
+        # Strict XML well-formedness check for every .xhtml and .ncx file in the EPUB
+        for member in names:
+            if member.endswith((".xhtml", ".ncx")):
+                try:
+                    ET.fromstring(zf.read(member))
+                except ET.ParseError as e:
+                    raise ValueError(f"EPUB 文件 XML 格式不合法 ({member}): {e}") from e
+
 
 def build_volume_epub(
     store: StateStore,
@@ -342,11 +363,15 @@ def build_volume_epub(
     if color_chapter_html is not None:
         for used_key in body_used_img_keys:
             color_chapter_html = re.sub(
-                rf'<div class="illus">\s*<img[^>]*\{{\{{IMG:{re.escape(used_key)}\}}\}}[^>]*/>\s*</div>',
+                rf'<(?:div|span) class="illus">\s*<img[^>]*\{{\{{IMG:{re.escape(used_key)}\}}\}}[^>]*/>\s*</(?:div|span)>',
                 "",
                 color_chapter_html,
             )
         color_chapter_html = _resolve_placeholders(color_chapter_html).strip()
+        # Only keep color.xhtml if it still contains at least one <img> or non-empty text
+        color_soup = BeautifulSoup(color_chapter_html, HTML_PARSER)
+        if not color_soup.find("img") and not color_soup.get_text(strip=True):
+            color_chapter_html = None
 
     manifest_items: list[tuple[str, str, str]] = [
         ("ncx", "toc.ncx", "application/x-dtbncx+xml"),

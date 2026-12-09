@@ -347,6 +347,18 @@ class StateStore:
 
             if preferred_key is not None:
                 key = preferred_key
+                conn.execute(
+                    """
+                    INSERT INTO images (book_id, volume_index, image_key, url, status, updated_at)
+                    VALUES (?, ?, ?, ?, 'pending', ?)
+                    ON CONFLICT(book_id, volume_index, image_key) DO UPDATE SET
+                        url=excluded.url,
+                        status=CASE WHEN images.status='done' THEN images.status ELSE 'pending' END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (book_id, volume_index, key, url, time.time()),
+                )
+                return key
             else:
                 # Reserve '000' exclusively for the volume cover; auto-numbered body images start at '001'
                 count_row = conn.execute(
@@ -363,14 +375,14 @@ class StateStore:
                     idx += 1
                     key = f"{idx:03d}"
 
-            conn.execute(
-                """
-                INSERT INTO images (book_id, volume_index, image_key, url, status, updated_at)
-                VALUES (?, ?, ?, ?, 'pending', ?)
-                """,
-                (book_id, volume_index, key, url, time.time()),
-            )
-            return key
+                conn.execute(
+                    """
+                    INSERT INTO images (book_id, volume_index, image_key, url, status, updated_at)
+                    VALUES (?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (book_id, volume_index, key, url, time.time()),
+                )
+                return key
 
     def mark_image_done(
         self,

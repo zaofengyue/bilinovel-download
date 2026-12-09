@@ -35,8 +35,10 @@ VERIFICATION_MARKERS = (
     "请完成安全验证",
 )
 
-# Single-shot JS executed inside the browser to strip position:absolute decoy <p> tags
-# and return clean #TextContent HTML + pagination/woff2 metadata in one round-trip.
+# Single-shot JS executed inside the browser to:
+# 1. Remove position:absolute decoy <p> tags by exact 1:1 index (no data-* misfire).
+# 2. Mark <p> tags rendered with custom 'read' woff2 font via data-woff2="1".
+# 3. Extract Simplified/Traditional prev/next links and all anchor hrefs.
 EXTRACT_CHAPTER_JS = r"""
 () => {
     const content = document.querySelector('#TextContent');
@@ -44,34 +46,30 @@ EXTRACT_CHAPTER_JS = r"""
         return { found: false, title: document.title, fullHtml: document.documentElement.outerHTML };
     }
 
-    // Clone so we never mutate the live page unpredictably
     const clone = content.cloneNode(true);
     const livePs = content.querySelectorAll('p');
-    const decoyAttrs = new Set();
+    const clonePs = clone.querySelectorAll('p');
+    const indicesToRemove = [];
 
-    for (const p of livePs) {
-        const style = window.getComputedStyle(p);
-        if (style && style.position === 'absolute') {
-            for (const attr of p.attributes) {
-                if (attr.name.startsWith('data-')) {
-                    decoyAttrs.add(`${attr.name}=${attr.value}`);
-                }
-            }
+    for (let i = 0; i < livePs.length && i < clonePs.length; i++) {
+        const style = window.getComputedStyle(livePs[i]);
+        if (!style) continue;
+        if (style.position === 'absolute') {
+            indicesToRemove.push(i);
+            continue;
+        }
+        const ff = (style.fontFamily || '').toLowerCase();
+        if (ff.includes('read')) {
+            clonePs[i].setAttribute('data-woff2', '1');
         }
     }
 
-    if (decoyAttrs.size > 0) {
-        for (const p of clone.querySelectorAll('p')) {
-            for (const attr of p.attributes) {
-                if (attr.name.startsWith('data-') && decoyAttrs.has(`${attr.name}=${attr.value}`)) {
-                    p.remove();
-                    break;
-                }
-            }
-        }
+    // Remove decoys in reverse index order so remaining indices stay valid
+    for (let j = indicesToRemove.length - 1; j >= 0; j--) {
+        clonePs[indicesToRemove[j]].remove();
     }
 
-    // Extract prev/next navigation links
+    // Extract prev/next navigation links (Simplified + Traditional Chinese)
     let prevHref = null;
     let nextHref = null;
     const navLinks = document.querySelectorAll('.mlfy_page a, #footlink a, .read-page a');
@@ -79,10 +77,10 @@ EXTRACT_CHAPTER_JS = r"""
         const txt = (a.textContent || '').trim();
         const href = a.getAttribute('href');
         if (!href) continue;
-        if (txt.includes('上一页') || txt.includes('上一章')) {
+        if (txt.includes('上一页') || txt.includes('上一頁') || txt.includes('上一章')) {
             prevHref = prevHref || href;
         }
-        if (txt.includes('下一页') || txt.includes('下一章')) {
+        if (txt.includes('下一页') || txt.includes('下一頁') || txt.includes('下一章')) {
             nextHref = nextHref || href;
         }
     }
@@ -241,7 +239,7 @@ class BrowserSession:
         combined = f"{title}\n{html[:4000]}"
         return any(marker in combined for marker in VERIFICATION_MARKERS)
 
-    async def _handle_human_check(self, url: str) -> None:
+    async def _handle_human_check(self, url: str, page=None) -> None:
         async with self._human_check_lock:
             # If another concurrent tab just resolved the same verification burst within 5s, skip duplicate prompt
             if time.monotonic() - self._last_human_check_resolved_at < 5.0:
@@ -251,6 +249,12 @@ class BrowserSession:
             if self._on_pause_for_human:
                 self._allow_full_resources = True
                 try:
+                    # Reload once with full resources (images/fonts) enabled so challenge UI renders cleanly
+                    if page is not None:
+                        try:
+                            await page.reload(wait_until="domcontentloaded", timeout=15000)
+                        except Exception:
+                            pass
                     await self._on_pause_for_human(msg)
                     self._last_human_check_resolved_at = time.monotonic()
                 finally:
@@ -278,7 +282,7 @@ class BrowserSession:
                     title = await page.title()
                     html = await page.content()
                     if await self._is_blocked_or_challenge(html, title, status=status):
-                        await self._handle_human_check(url)
+                        await self._handle_human_check(url, page=page)
                         continue
                     await self._sleep_interval()
                     return html
@@ -316,7 +320,7 @@ class BrowserSession:
                         title = str(data.get("title") or "")
                         full_html = str(data.get("fullHtml") or "")
                         if await self._is_blocked_or_challenge(full_html, title, status=status):
-                            await self._handle_human_check(url)
+                            await self._handle_human_check(url, page=page)
                             continue
                         raise ValueError(f"未在页面中找到正文容器 #TextContent (title={title!r}, status={status})")
 

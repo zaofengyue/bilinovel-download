@@ -533,14 +533,19 @@
       const queueBox = document.getElementById('queueBox');
       const queueChips = document.getElementById('queueChips');
       const pending = st.pending_queue || [];
-      if (pending.length > 0) {
+      const cur = st.current_job;
+      if (cur || pending.length > 0) {
         queueBox.classList.remove('hidden');
-        queueChips.innerHTML = pending.map(q =>
+        const curHtml = cur
+          ? `<span class="badge badge-done" style="padding:4px 10px;">当前: #${escapeHtml(cur.book_id)} (卷 ${escapeHtml(cur.volumes)})</span>`
+          : '';
+        const pendingHtml = pending.map(q =>
           `<span class="badge badge-inc" style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;">
             #${escapeHtml(q.book_id)} (卷 ${escapeHtml(q.volumes)})
             <a href="javascript:void(0)" onclick="removeQueuedJob('${q.id}')" style="color:inherit;text-decoration:none;font-weight:700;" title="移出队列">✕</a>
           </span>`
         ).join('');
+        queueChips.innerHTML = curHtml + pendingHtml;
       } else {
         queueBox.classList.add('hidden');
         queueChips.innerHTML = '';

@@ -11,8 +11,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 if __package__ in (None, ""):
@@ -199,79 +199,90 @@ class TaskManager:
         self.add_log("info", f"创建下载队列，共 {len(validated_jobs)} 项任务")
 
         async def _runner() -> None:
-            async with self._scraper_lock:
-                scraper = BiliNovelScraper(
-                    self.config,
-                    self.store,
-                    on_log=self.add_log,
-                    on_progress=self.update_progress,
-                    on_pause_for_human=self.pause_for_human,
-                )
-                try:
-                    while self.pending_queue and not self.cancel_event.is_set():
-                        job = self.pending_queue.popleft()
-                        self.current_job = job
-                        b_id = job["book_id"]
-                        v_spec = job["volumes"]
+            try:
+                while True:
+                    async with self._scraper_lock:
+                        scraper = BiliNovelScraper(
+                            self.config,
+                            self.store,
+                            on_log=self.add_log,
+                            on_progress=self.update_progress,
+                            on_pause_for_human=self.pause_for_human,
+                        )
                         try:
-                            cat = await scraper.fetch_catalog(b_id)
-                            # Sync latest volume count if book is on bookshelf
-                            if self.bookshelf.get_book(b_id):
-                                self.bookshelf.upsert_book(
-                                    book_id=b_id,
-                                    title=cat.title,
-                                    author=cat.author,
-                                    publisher=cat.publisher,
-                                    latest_volume_count=len(cat.volumes),
-                                    cover_url=cat.cover_url,
-                                )
-                            valid_vols = parse_volume_spec(v_spec, max_volume=len(cat.volumes))
-                            for vol_idx in valid_vols:
-                                if self.cancel_event.is_set():
-                                    break
-                                rep = await scraper.download_volume(
-                                    book_id=b_id,
-                                    volume_index=vol_idx,
-                                    catalog=cat,
-                                    cancel_event=self.cancel_event,
-                                    pause_event=self.pause_event,
-                                )
-                                if rep.is_complete:
-                                    self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
-                                self.reports.append(
-                                    {
-                                        "book_id": rep.book_id,
-                                        "book_title": rep.book_title,
-                                        "volume_index": rep.volume_index,
-                                        "volume_name": rep.volume_name,
-                                        "is_complete": rep.is_complete,
-                                        "done_chapters": rep.done_chapters,
-                                        "total_chapters": rep.total_chapters,
-                                        "failed_chapters": rep.failed_chapters,
-                                        "done_images": rep.done_images,
-                                        "total_images": rep.total_images,
-                                        "failed_images": rep.failed_images,
-                                        "warnings": rep.warnings,
-                                        "epub_path": str(rep.epub_result.epub_path) if rep.epub_result else None,
-                                    }
-                                )
-                        except Exception as job_err:
-                            self.add_log("error", f"队列任务失败 (书号 {b_id}, 卷号 {v_spec}): {job_err}")
+                            while self.pending_queue and not self.cancel_event.is_set():
+                                job = self.pending_queue.popleft()
+                                self.current_job = job
+                                b_id = job["book_id"]
+                                v_spec = job["volumes"]
+                                try:
+                                    cat = await scraper.fetch_catalog(b_id)
+                                    # Sync latest volume count if book is on bookshelf
+                                    if self.bookshelf.get_book(b_id):
+                                        self.bookshelf.upsert_book(
+                                            book_id=b_id,
+                                            title=cat.title,
+                                            author=cat.author,
+                                            publisher=cat.publisher,
+                                            latest_volume_count=len(cat.volumes),
+                                            cover_url=cat.cover_url,
+                                        )
+                                    valid_vols = parse_volume_spec(v_spec, max_volume=len(cat.volumes))
+                                    for vol_idx in valid_vols:
+                                        if self.cancel_event.is_set():
+                                            break
+                                        rep = await scraper.download_volume(
+                                            book_id=b_id,
+                                            volume_index=vol_idx,
+                                            catalog=cat,
+                                            cancel_event=self.cancel_event,
+                                            pause_event=self.pause_event,
+                                        )
+                                        if rep.is_complete:
+                                            self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
+                                        self.reports.append(
+                                            {
+                                                "book_id": rep.book_id,
+                                                "book_title": rep.book_title,
+                                                "volume_index": rep.volume_index,
+                                                "volume_name": rep.volume_name,
+                                                "is_complete": rep.is_complete,
+                                                "done_chapters": rep.done_chapters,
+                                                "total_chapters": rep.total_chapters,
+                                                "failed_chapters": rep.failed_chapters,
+                                                "done_images": rep.done_images,
+                                                "total_images": rep.total_images,
+                                                "failed_images": rep.failed_images,
+                                                "warnings": rep.warnings,
+                                                "epub_path": str(rep.epub_result.epub_path) if rep.epub_result else None,
+                                            }
+                                        )
+                                except Exception as job_err:
+                                    self.add_log("error", f"队列任务失败 (书号 {b_id}, 卷号 {v_spec}): {job_err}")
+                        except Exception as e:
+                            self.add_log("error", f"任务异常终止: {e}")
+                        finally:
+                            self.current_job = None
+                            await scraper.close()
+
+                    # Atomically check if new tasks were enqueued during `await scraper.close()`
+                    if self.pending_queue and not self.cancel_event.is_set():
+                        self.add_log("info", "检测到收尾期间新追加的任务，继续执行队列...")
+                        continue
+
                     self.add_log("info", "队列任务已全部结束。")
                     if not self.cancel_event.is_set() and self.reports:
                         ok_cnt = sum(1 for r in self.reports if r["is_complete"])
                         fail_cnt = len(self.reports) - ok_cnt
                         summary = f"成功打包 {ok_cnt} 卷" + (f"，{fail_cnt} 卷有失败项" if fail_cnt else "，全部校验通过！")
                         self._notify("哔哩轻小说下载完成", summary)
-                except Exception as e:
-                    self.add_log("error", f"任务异常终止: {e}")
-                finally:
-                    await scraper.close()
-                    self.running = False
-                    self.paused = False
-                    self.current_job = None
-                    self.pause_event.set()
-                    self.paused_message = None
+                    break
+            finally:
+                self.running = False
+                self.paused = False
+                self.current_job = None
+                self.pause_event.set()
+                self.paused_message = None
 
         self.current_task = asyncio.create_task(_runner())
         return {"ok": True, "queued": False, "queue_size": len(self.pending_queue)}
@@ -389,6 +400,20 @@ class TaskManager:
 
 manager = TaskManager()
 app = FastAPI(title="哔哩轻小说高可靠 EPUB 下载器")
+
+
+@app.middleware("http")
+async def _localhost_csrf_guard(request: Request, call_next):
+    """Block cross-origin mutating requests from external websites to localhost API."""
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin and not (
+            origin.startswith("http://127.0.0.1:")
+            or origin.startswith("http://localhost:")
+            or origin in ("http://127.0.0.1", "http://localhost")
+        ):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden cross-origin request"})
+    return await call_next(request)
 
 
 class DownloadRequest(BaseModel):
