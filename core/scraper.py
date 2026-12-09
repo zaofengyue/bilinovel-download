@@ -63,39 +63,6 @@ class VolumeDownloadReport:
         return not self.failed_chapters and not self.failed_images and self.done_chapters == self.total_chapters
 
 
-def _is_broken_url(url: str) -> bool:
-    u = (url or "").strip().lower()
-    return not u or "javascript" in u or "cid" in u
-
-
-def validate_repaired_chapter_url(
-    raw_href: str | None,
-    origin: str,
-    book_id: str,
-    chap_urls: list[str],
-    target_idx: int,
-) -> str | None:
-    """
-    Normalize and validate a repaired chapter URL:
-    1. Must resolve to a genuine chapter path `^/novel/{book_id}/\\d+\\.html$` (rejects /catalog, book main page, etc.).
-    2. Must NOT collide with any other chapter's existing valid URL in this volume (prevents self-loop & chapter-skip).
-    """
-    if not raw_href or _is_broken_url(raw_href):
-        return None
-    fixed = urljoin(origin, raw_href)
-    fixed = re.sub(r"_\d+(?=\.html$)", "", fixed)
-    path = urlparse(fixed).path
-    if not re.match(rf"^/novel/{re.escape(str(book_id))}/\d+\.html$", path):
-        return None
-    for j, existing in enumerate(chap_urls):
-        if j == target_idx or _is_broken_url(existing):
-            continue
-        existing_norm_path = re.sub(r"_\d+(?=\.html$)", "", urlparse(existing).path)
-        if existing_norm_path == path:
-            return None
-    return fixed
-
-
 class BiliNovelScraper:
     """
     High-reliability BiliNovel scraper & volume download orchestrator.
