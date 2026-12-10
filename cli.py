@@ -80,9 +80,15 @@ async def cmd_download(book_id: str, volume_spec: str, config: AppConfig) -> int
                 console.print(f"[yellow]告警 ({len(report.warnings)} 条):[/yellow]")
                 for w in report.warnings[:10]:
                     console.print(f"  - {w}")
-            if report.is_complete and report.epub_result:
+            if report.epub_result is not None:
                 BookshelfStore(BASE_DIR).mark_volume_downloaded(book_id, vol_idx)
-                console.print(f"[bold green]已生成并通过自检:[/bold green] {report.epub_result.epub_path}")
+                if report.only_dead_images_failed:
+                    console.print(
+                        f"[bold green]已跳过 {len(report.failed_images)} 张 404 死图并生成自检通过:[/bold green] "
+                        f"{report.epub_result.epub_path}"
+                    )
+                else:
+                    console.print(f"[bold green]已生成并通过自检:[/bold green] {report.epub_result.epub_path}")
             else:
                 all_ok = False
                 if report.failed_chapters:
@@ -110,17 +116,22 @@ def cmd_repack(book_id: str, volume_index: int, allow_incomplete: bool, config: 
         allow_incomplete=allow_incomplete,
         text_convert=config.text_convert,
     )
-    if not allow_incomplete and res.verified:
-        vol = store.get_volume(book_id, volume_index)
-        if vol:
-            store.upsert_volume(
-                book_id=book_id,
-                volume_index=volume_index,
-                volume_name=vol["volume_name"],
-                status="done",
-                epub_path=str(res.epub_path),
-            )
-        BookshelfStore(BASE_DIR).mark_volume_downloaded(book_id, volume_index)
+    if res.verified:
+        chaps = store.get_chapters(book_id, volume_index)
+        all_chaps_done = bool(chaps) and all(
+            c.status == "done" and bool(c.content_path) and Path(c.content_path).exists() for c in chaps
+        )
+        if not allow_incomplete or all_chaps_done:
+            vol = store.get_volume(book_id, volume_index)
+            if vol:
+                store.upsert_volume(
+                    book_id=book_id,
+                    volume_index=volume_index,
+                    volume_name=vol["volume_name"],
+                    status="done",
+                    epub_path=str(res.epub_path),
+                )
+            BookshelfStore(BASE_DIR).mark_volume_downloaded(book_id, volume_index)
     console.print(
         f"[bold green]重打包成功并通过自检:[/bold green] {res.epub_path} "
         f"({res.chapter_count} 章, {res.image_count} 图)"

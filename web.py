@@ -681,7 +681,9 @@ async def api_repack(req: RepackRequest) -> dict[str, Any]:
         )
         if res.verified:
             chaps = manager.store.get_chapters(req.book_id, req.volume_index)
-            all_chaps_done = bool(chaps) and all(c.status == "done" for c in chaps)
+            all_chaps_done = bool(chaps) and all(
+                c.status == "done" and bool(c.content_path) and Path(c.content_path).exists() for c in chaps
+            )
             if not req.allow_incomplete or all_chaps_done:
                 vol = manager.store.get_volume(req.book_id, req.volume_index)
                 if vol:

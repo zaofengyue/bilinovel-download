@@ -44,8 +44,8 @@ class BookCatalog:
 
 
 def _is_permanent_image_not_found_error(err: str) -> bool:
-    low = (err or "").lower()
-    return ("404" in low) or ("410" in low) or ("源站图片不存在" in err)
+    text = err or ""
+    return ("源站图片不存在" in text) or bool(re.search(r"\bhttp\s+(?:404|410)\b", text.lower()))
 
 
 @dataclass

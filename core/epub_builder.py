@@ -313,7 +313,7 @@ def resolve_image_placeholders(
         return ""
 
     cleaned = re.sub(
-        r'<(?:div|span)\s+class="illus">\s*<img[^>]*\{\{IMG:([^}]+)\}\}[^>]*/>\s*</(?:div|span)>',
+        r'<(?:div|span)\s+class="illus">\s*<img[^>]*\{\{IMG:([^}]+)\}\}[^>]*/?>\s*</(?:div|span)>',
         _strip_missing_wrapper,
         raw_html,
     )
