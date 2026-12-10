@@ -66,6 +66,10 @@ def validate_and_normalize_image(raw_bytes: bytes) -> tuple[bytes, str, str, int
         return buf.getvalue(), ".jpg", "image/jpeg", width, height
 
 
+class PermanentImageNotFoundError(RuntimeError):
+    """Raised when the remote image server permanently returns HTTP 404 / 410."""
+
+
 class ImageDownloader:
     """Async httpx image downloader with Pillow validation, atomic writes, and browser fallback."""
 
@@ -166,9 +170,10 @@ class ImageDownloader:
             items: list[ImageRecord],
             concurrency: int,
             prefer_browser_first: bool = False,
-        ) -> list[ImageRecord]:
+        ) -> tuple[list[ImageRecord], int]:
             nonlocal done_count
             still_failed: list[ImageRecord] = []
+            permanent_failed = 0
             sem = asyncio.Semaphore(max(1, concurrency))
             read_timeout = max(45.0, float(self.config.image_timeout_sec))
             timeout = httpx.Timeout(connect=15.0, read=read_timeout, write=15.0, pool=15.0)
@@ -183,7 +188,7 @@ class ImageDownloader:
             ) as client:
 
                 async def _worker(rec: ImageRecord) -> None:
-                    nonlocal done_count
+                    nonlocal done_count, permanent_failed
                     if pause_event is not None:
                         await pause_event.wait()
                     if cancel_event and cancel_event.is_set():
@@ -211,6 +216,11 @@ class ImageDownloader:
                                 done_count += 1
                                 if on_progress:
                                     on_progress(done_count, total)
+                        except PermanentImageNotFoundError as e:
+                            self.store.mark_image_failed(book_id, volume_index, rec.image_key, str(e))
+                            self._log("warning", f"插图 [{rec.image_key}] 源站 404/410 永久失效，已跳过重试: {rec.url}")
+                            async with progress_lock:
+                                permanent_failed += 1
                         except Exception as e:
                             self.store.mark_image_failed(book_id, volume_index, rec.image_key, str(e))
                             self._log("warning", f"插图 [{rec.image_key}] 本轮下载失败: {rec.url} -> {e}")
@@ -218,12 +228,15 @@ class ImageDownloader:
                                 still_failed.append(rec)
 
                 await asyncio.gather(*(_worker(rec) for rec in items))
-            return still_failed
+            return still_failed, permanent_failed
 
         # Round 1: normal concurrent pass
-        failed_items = await _run_pass(todo, concurrency=max(1, int(self.config.image_concurrency)))
+        failed_items, total_permanent_failed = await _run_pass(
+            todo, concurrency=max(1, int(self.config.image_concurrency))
+        )
 
         # Automatic calm recovery rounds (serial, with longer 429 cooldown + browser network fallback)
+        # Permanent 404/410 dead links are excluded so they never waste recovery cooldowns.
         for recovery_round in range(1, 3):
             if not failed_items or (cancel_event and cancel_event.is_set()):
                 break
@@ -237,16 +250,17 @@ class ImageDownloader:
                 await pause_event.wait()
             if cancel_event and cancel_event.is_set():
                 break
-            failed_items = await _run_pass(
+            failed_items, round_perm = await _run_pass(
                 failed_items,
                 concurrency=1,
                 prefer_browser_first=(recovery_round >= 2),
             )
+            total_permanent_failed += round_perm
 
         for rec in failed_items:
             self._log("error", f"插图 [{rec.image_key}] 经多轮重试与补救后仍失败: {rec.url}")
 
-        return done_count, len(failed_items)
+        return done_count, len(failed_items) + total_permanent_failed
 
     def _candidate_urls(self, url: str) -> list[str]:
         candidates = [url]
@@ -267,10 +281,12 @@ class ImageDownloader:
     ) -> tuple[bytes, str, str, int, int]:
         """Fetch AND strictly validate image inside the retry loop with shared 429 cooldown handling."""
         candidate_urls = self._candidate_urls(url)
-        last_err: Exception | None = None
+        httpx_err: Exception | None = None
+        httpx_not_found_urls = 0
 
         async def _try_browser() -> tuple[bytes, str, str, int, int]:
-            nonlocal last_err
+            browser_err: Exception | None = None
+            browser_not_found_urls = 0
             for target_url in candidate_urls:
                 try:
                     if wait_rate_limit:
@@ -278,13 +294,21 @@ class ImageDownloader:
                     raw = await self.browser.fetch_binary_via_browser(target_url)
                     return validate_and_normalize_image(raw)
                 except Exception as e:
-                    last_err = e
+                    browser_err = e
+                    err_str = str(e)
+                    if "HTTP 404" in err_str or "HTTP 410" in err_str:
+                        browser_not_found_urls += 1
+                        continue
                     await asyncio.sleep(random.uniform(1.0, 2.0))
-            raise RuntimeError(f"浏览器网络栈拉取失败: {last_err}")
+            if browser_not_found_urls == len(candidate_urls):
+                raise PermanentImageNotFoundError(f"源站图片不存在 ({browser_err})")
+            raise RuntimeError(f"浏览器网络栈拉取失败: {browser_err}")
 
         if prefer_browser_first:
             try:
                 return await _try_browser()
+            except PermanentImageNotFoundError:
+                raise
             except Exception:
                 pass
 
@@ -297,16 +321,23 @@ class ImageDownloader:
                     if resp.status_code == 429:
                         delay = on_429(resp.headers.get("Retry-After"), attempt) if on_429 else (6.0 + attempt * 3.0)
                         self._log("warning", f"图床返回 429 限流，所有插图下载暂停冷却 {delay:.1f}s 后重试...")
-                        last_err = httpx.HTTPStatusError("429 Too Many Requests", request=resp.request, response=resp)
+                        httpx_err = httpx.HTTPStatusError("429 Too Many Requests", request=resp.request, response=resp)
                         if wait_rate_limit:
                             await wait_rate_limit()
                         else:
                             await asyncio.sleep(delay)
                         continue
+                    if resp.status_code in (404, 410):
+                        httpx_not_found_urls += 1
+                        httpx_err = httpx.HTTPStatusError(
+                            f"HTTP {resp.status_code} Not Found", request=resp.request, response=resp
+                        )
+                        # Permanent not-found: do not waste retries on this URL
+                        break
                     resp.raise_for_status()
                     return validate_and_normalize_image(resp.content)
                 except Exception as e:
-                    last_err = e
+                    httpx_err = e
                     backoff = min(12.0, (1.8 ** (attempt - 1)) + random.uniform(0.5, 1.2))
                     await asyncio.sleep(backoff)
 
@@ -314,5 +345,9 @@ class ImageDownloader:
         try:
             self._log("warning", f"httpx 下载/校验图片失败，尝试浏览器网络栈回退拉取: {url}")
             return await _try_browser()
+        except PermanentImageNotFoundError:
+            if httpx_not_found_urls == len(candidate_urls):
+                raise PermanentImageNotFoundError(f"源站图片不存在 (HTTP 404/410): {url}")
+            raise
         except Exception as fallback_err:
-            raise RuntimeError(f"httpx 失败 ({last_err}) 且浏览器回退失败 ({fallback_err})")
+            raise RuntimeError(f"httpx 失败 ({httpx_err}) 且浏览器回退失败 ({fallback_err})")

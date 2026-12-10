@@ -267,7 +267,8 @@ class TaskManager:
                                             cancel_event=self.cancel_event,
                                             pause_event=self.pause_event,
                                         )
-                                        if rep.is_complete:
+                                        vol_packed = rep.is_complete or (rep.epub_result is not None)
+                                        if vol_packed:
                                             self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
                                         self.reports.append(
                                             {
@@ -275,7 +276,8 @@ class TaskManager:
                                                 "book_title": rep.book_title,
                                                 "volume_index": rep.volume_index,
                                                 "volume_name": rep.volume_name,
-                                                "is_complete": rep.is_complete,
+                                                "is_complete": vol_packed,
+                                                "skipped_dead_images": len(rep.failed_images) if rep.only_dead_images_failed else 0,
                                                 "done_chapters": rep.done_chapters,
                                                 "total_chapters": rep.total_chapters,
                                                 "failed_chapters": rep.failed_chapters,
@@ -677,17 +679,20 @@ async def api_repack(req: RepackRequest) -> dict[str, Any]:
             allow_incomplete=req.allow_incomplete,
             text_convert=manager.config.text_convert,
         )
-        if not req.allow_incomplete and res.verified:
-            vol = manager.store.get_volume(req.book_id, req.volume_index)
-            if vol:
-                manager.store.upsert_volume(
-                    book_id=req.book_id,
-                    volume_index=req.volume_index,
-                    volume_name=vol["volume_name"],
-                    status="done",
-                    epub_path=str(res.epub_path),
-                )
-            manager.bookshelf.mark_volume_downloaded(req.book_id, req.volume_index)
+        if res.verified:
+            chaps = manager.store.get_chapters(req.book_id, req.volume_index)
+            all_chaps_done = bool(chaps) and all(c.status == "done" for c in chaps)
+            if not req.allow_incomplete or all_chaps_done:
+                vol = manager.store.get_volume(req.book_id, req.volume_index)
+                if vol:
+                    manager.store.upsert_volume(
+                        book_id=req.book_id,
+                        volume_index=req.volume_index,
+                        volume_name=vol["volume_name"],
+                        status="done",
+                        epub_path=str(res.epub_path),
+                    )
+                manager.bookshelf.mark_volume_downloaded(req.book_id, req.volume_index)
         return {
             "ok": True,
             "epub_path": str(res.epub_path),

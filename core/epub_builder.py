@@ -295,6 +295,43 @@ def verify_epub(epub_path: Path) -> None:
                     raise ValueError(f"EPUB 文件 XML 格式不合法 ({member}): {e}") from e
 
 
+def resolve_image_placeholders(
+    raw_html: str,
+    img_map: dict[str, tuple[str, Path, str, int, int]],
+) -> str:
+    """
+    Replace `{{IMG:key}}` placeholders with relative EPUB paths.
+    When an image key is missing from `img_map` (e.g. skipped 404 dead image),
+    cleanly strip its enclosing `<div/span class="illus">` or standalone `<img>`
+    so no broken `<img src="" />` tag remains in the EPUB XHTML.
+    """
+
+    def _strip_missing_wrapper(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in img_map:
+            return match.group(0)
+        return ""
+
+    cleaned = re.sub(
+        r'<(?:div|span)\s+class="illus">\s*<img[^>]*\{\{IMG:([^}]+)\}\}[^>]*/>\s*</(?:div|span)>',
+        _strip_missing_wrapper,
+        raw_html,
+    )
+    cleaned = re.sub(
+        r'<img[^>]*\{\{IMG:([^}]+)\}\}[^>]*/?>',
+        _strip_missing_wrapper,
+        cleaned,
+    )
+
+    def _sub(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in img_map:
+            return f"../Images/{img_map[key][0]}"
+        return ""
+
+    return IMG_PLACEHOLDER_RE.sub(_sub, cleaned)
+
+
 def build_volume_epub(
     store: StateStore,
     book_id: str,
@@ -336,13 +373,7 @@ def build_volume_epub(
             )
 
     def _resolve_placeholders(raw_html: str) -> str:
-        def _sub(match: re.Match[str]) -> str:
-            key = match.group(1)
-            if key in img_map:
-                return f"../Images/{img_map[key][0]}"
-            return ""
-
-        return IMG_PLACEHOLDER_RE.sub(_sub, raw_html)
+        return resolve_image_placeholders(raw_html, img_map)
 
     color_title = (vol.get("color_chapter_title") or "").strip()
     body_chapters: list[tuple[str, str]] = []  # (title, resolved_body_html)

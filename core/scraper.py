@@ -43,6 +43,11 @@ class BookCatalog:
     volumes: list[VolumeSummary]
 
 
+def _is_permanent_image_not_found_error(err: str) -> bool:
+    low = (err or "").lower()
+    return ("404" in low) or ("410" in low) or ("源站图片不存在" in err)
+
+
 @dataclass
 class VolumeDownloadReport:
     book_id: str
@@ -61,6 +66,12 @@ class VolumeDownloadReport:
     @property
     def is_complete(self) -> bool:
         return not self.failed_chapters and not self.failed_images and self.done_chapters == self.total_chapters
+
+    @property
+    def only_dead_images_failed(self) -> bool:
+        if self.failed_chapters or self.done_chapters != self.total_chapters or not self.failed_images:
+            return False
+        return all(_is_permanent_image_not_found_error(img.get("error", "")) for img in self.failed_images)
 
 
 class BiliNovelScraper:
@@ -457,8 +468,17 @@ class BiliNovelScraper:
         # Build completion report
         report = self._build_report(book_id, catalog.title, volume_index, vol.volume_name, all_warnings)
 
-        if report.is_complete and not (cancel_event and cancel_event.is_set()):
-            self._log("info", "所有章节与插图均已校验通过，开始构建 EPUB...")
+        can_auto_pack = report.is_complete or report.only_dead_images_failed
+        if can_auto_pack and not (cancel_event and cancel_event.is_set()):
+            if report.only_dead_images_failed:
+                dead_cnt = len(report.failed_images)
+                self._log(
+                    "warning",
+                    f"所有章节已完成，仅 {dead_cnt} 张插图为源站 404/410 死链，自动跳过失效图片并构建 EPUB...",
+                )
+                report.warnings.append(f"已自动跳过 {dead_cnt} 张源站 404/410 失效插图")
+            else:
+                self._log("info", "所有章节与插图均已校验通过，开始构建 EPUB...")
             self._emit_progress(
                 {
                     "stage": "packing",
@@ -474,6 +494,7 @@ class BiliNovelScraper:
                 book_id,
                 volume_index,
                 Path(self.config.out_dir),
+                allow_incomplete=report.only_dead_images_failed,
                 text_convert=self.config.text_convert,
             )
             report.epub_result = epub_result

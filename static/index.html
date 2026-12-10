@@ -660,8 +660,11 @@
       const reportBox = document.getElementById('reportBox');
       const visibleReports = isDismissedIdle ? [] : reports;
       reportBox.innerHTML = visibleReports.map(r => {
+        const skippedDead = Number(r.skipped_dead_images || 0);
         const badge = r.is_complete
-          ? `<span class="badge badge-done">完整并已自检</span>`
+          ? (skippedDead > 0
+            ? `<span class="badge badge-done">已打包（跳过 ${skippedDead} 张404图）</span>`
+            : `<span class="badge badge-done">完整并已自检</span>`)
           : `<span class="badge badge-inc">有失败项（未打包）</span>`;
         const extra = r.epub_path
           ? `<div class="subtitle">EPUB: ${escapeHtml(r.epub_path)}</div>`
@@ -922,13 +925,30 @@
   }
 
   async function repack(bookId, volumeIndex) {
-    const resp = await fetch('/api/repack', {
+    let resp = await fetch('/api/repack', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ book_id: String(bookId), volume_index: volumeIndex, allow_incomplete: false })
     });
-    const data = await resp.json();
-    if (!resp.ok) return alert(data.detail || '打包失败');
+    let data = await resp.json();
+    if (!resp.ok) {
+      const detail = String(data.detail || '打包失败');
+      if (detail.includes('本卷尚有未完成项') && detail.includes('章节: 0')) {
+        const ok = confirm(
+          `${detail}\n\n本卷所有正文均已完整，仅部分插图缺失（常见于源站 404 失效图片）。\n是否忽略缺失图片直接打包 EPUB？（缺失图片标签会自动清理，不留裂图）`
+        );
+        if (!ok) return;
+        resp = await fetch('/api/repack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ book_id: String(bookId), volume_index: volumeIndex, allow_incomplete: true })
+        });
+        data = await resp.json();
+        if (!resp.ok) return alert(data.detail || '打包失败');
+      } else {
+        return alert(detail);
+      }
+    }
     alert(`打包成功并通过自检！\n路径: ${data.epub_path}`);
     loadCache();
   }
