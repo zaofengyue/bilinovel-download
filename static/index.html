@@ -317,6 +317,7 @@
         <div class="row">
           <button class="secondary" id="btnRefreshCache" onclick="loadCache(true)">刷新</button>
           <button class="primary" id="btnRetryAllIncomplete" onclick="retryAllIncomplete(this)" disabled>续传全部未完成</button>
+          <button class="secondary" id="btnClearDoneCache" onclick="clearDoneCache()" disabled>删除已完成</button>
           <button class="danger" id="btnClearAllCache" onclick="clearAllCache()">全部删除</button>
         </div>
       </div>
@@ -717,11 +718,21 @@
       const resp = await fetch('/api/cache', { cache: 'no-store' });
       const rows = await resp.json();
       const incCount = rows.filter(r => r.status !== 'done').length;
+      const doneCount = rows.filter(r => r.status === 'done').length;
       const retryAllBtn = document.getElementById('btnRetryAllIncomplete');
       if (retryAllBtn) {
         retryAllBtn.textContent = incCount > 0 ? `续传全部未完成 (${incCount})` : '续传全部未完成';
         retryAllBtn.dataset.origText = retryAllBtn.textContent;
         retryAllBtn.disabled = incCount === 0;
+      }
+      const clearDoneBtn = document.getElementById('btnClearDoneCache');
+      if (clearDoneBtn) {
+        clearDoneBtn.textContent = doneCount > 0 ? `删除已完成 (${doneCount})` : '删除已完成';
+        clearDoneBtn.disabled = doneCount === 0;
+      }
+      const clearAllBtn = document.getElementById('btnClearAllCache');
+      if (clearAllBtn) {
+        clearAllBtn.disabled = rows.length === 0;
       }
       const tbody = document.getElementById('cacheBody');
       if (!rows.length) {
@@ -765,11 +776,25 @@
     pollState();
   }
 
+  async function clearDoneCache() {
+    if (!confirm('确认删除全部「已完成」的本地缓存吗？\n（仅清理已打包完成的缓存文件，保留未完成缓存以便续传，不会删除 download/ 中的 EPUB 与「我的书架」）')) return;
+    const resp = await fetch('/api/cache?only_done=true', { method: 'DELETE' });
+    const data = await resp.json();
+    if (!resp.ok) return alert(data.detail || '删除已完成缓存失败');
+    if (data.skipped > 0) {
+      alert(`已清理 ${data.deleted} 卷已完成缓存（自动跳过 ${data.skipped} 卷正在下载/队列中的缓存）。`);
+    }
+    loadCache(false);
+  }
+
   async function clearAllCache() {
-    if (!confirm('确认删除全部本地缓存吗？\n（仅清理 data/cache 缓存文件，不会删除 download/ 中已生成的 EPUB 电子书与「我的书架」追更记录）')) return;
+    if (!confirm('确认删除全部本地缓存吗？\n（下载中会自动跳过正在运行/排队中的卷；不会删除 download/ 中已生成的 EPUB 电子书与「我的书架」追更记录）')) return;
     const resp = await fetch('/api/cache', { method: 'DELETE' });
     const data = await resp.json();
     if (!resp.ok) return alert(data.detail || '全部删除失败');
+    if (data.skipped > 0) {
+      alert(`已清理 ${data.deleted} 卷闲置缓存（已自动跳过 ${data.skipped} 卷正在下载/队列中的缓存）。`);
+    }
     loadCache(false);
   }
 

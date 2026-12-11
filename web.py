@@ -52,9 +52,38 @@ class TaskManager:
         self.logs: deque[dict[str, Any]] = deque(maxlen=300)
         self.reports: list[dict[str, Any]] = []
         self.current_job: dict[str, str] | None = None
+        self.active_volume: tuple[str, int] | None = None
         self.pending_queue: deque[dict[str, str]] = deque()
         self._scraper_lock = asyncio.Lock()
         self._notify_cb = None
+
+    def get_protected_volumes(self) -> set[tuple[str, int]]:
+        """Volumes currently being downloaded or queued (must not be deleted mid-run)."""
+        protected: set[tuple[str, int]] = set()
+        if not self.running:
+            return protected
+        if self.active_volume is not None:
+            protected.add(self.active_volume)
+        if self.current_job:
+            for v in parse_volume_spec(self.current_job["volumes"]):
+                protected.add((str(self.current_job["book_id"]), v))
+        for q in list(self.pending_queue):
+            for v in parse_volume_spec(q["volumes"]):
+                protected.add((str(q["book_id"]), v))
+        return protected
+
+    def is_volume_protected(self, book_id: str, volume_index: int) -> bool:
+        return (str(book_id).strip(), int(volume_index)) in self.get_protected_volumes()
+
+    def is_volume_downloading(self, book_id: str, volume_index: int) -> bool:
+        if not self.running:
+            return False
+        target = (str(book_id).strip(), int(volume_index))
+        if self.active_volume is not None:
+            return self.active_volume == target
+        if self.current_job:
+            return target in {(str(self.current_job["book_id"]), v) for v in parse_volume_spec(self.current_job["volumes"])}
+        return False
 
     def set_notify_callback(self, cb) -> None:
         self._notify_cb = cb
@@ -260,13 +289,17 @@ class TaskManager:
                                     for vol_idx in valid_vols:
                                         if self.cancel_event.is_set():
                                             break
-                                        rep = await scraper.download_volume(
-                                            book_id=b_id,
-                                            volume_index=vol_idx,
-                                            catalog=cat,
-                                            cancel_event=self.cancel_event,
-                                            pause_event=self.pause_event,
-                                        )
+                                        self.active_volume = (b_id, vol_idx)
+                                        try:
+                                            rep = await scraper.download_volume(
+                                                book_id=b_id,
+                                                volume_index=vol_idx,
+                                                catalog=cat,
+                                                cancel_event=self.cancel_event,
+                                                pause_event=self.pause_event,
+                                            )
+                                        finally:
+                                            self.active_volume = None
                                         vol_packed = rep.is_complete or (rep.epub_result is not None)
                                         if vol_packed:
                                             self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
@@ -295,6 +328,7 @@ class TaskManager:
                             job_error_cnt += 1
                             self.add_log("error", f"任务异常终止: {e}")
                         finally:
+                            self.active_volume = None
                             self.current_job = None
                             await scraper.close()
 
@@ -334,6 +368,7 @@ class TaskManager:
             finally:
                 self.running = False
                 self.paused = False
+                self.active_volume = None
                 self.current_job = None
                 self.pause_event.set()
                 self.paused_message = None
@@ -597,11 +632,31 @@ async def api_cache() -> list[dict[str, Any]]:
 
 
 @app.delete("/api/cache")
-async def api_clear_all_cache() -> dict[str, Any]:
-    if manager.running:
-        raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请先取消或等待完成后再清空缓存")
-    deleted = manager.store.clear_all_cache()
-    return {"ok": True, "deleted": deleted}
+async def api_clear_all_cache(only_done: bool = False) -> dict[str, Any]:
+    if not only_done and not manager.running:
+        deleted = await asyncio.to_thread(manager.store.clear_all_cache)
+        return {"ok": True, "deleted": deleted, "skipped": 0, "only_done": False}
+
+    protected = manager.get_protected_volumes()
+    rows = manager.store.list_cached_volumes()
+
+    def _delete_filtered() -> tuple[int, int]:
+        deleted_cnt = 0
+        skipped_cnt = 0
+        for r in rows:
+            if only_done and r.get("status") != "done":
+                continue
+            b_id = str(r["book_id"]).strip()
+            v_idx = int(r["volume_index"])
+            if (b_id, v_idx) in protected:
+                skipped_cnt += 1
+                continue
+            if manager.store.delete_volume_cache(b_id, v_idx):
+                deleted_cnt += 1
+        return deleted_cnt, skipped_cnt
+
+    deleted, skipped = await asyncio.to_thread(_delete_filtered)
+    return {"ok": True, "deleted": deleted, "skipped": skipped, "only_done": only_done}
 
 
 @app.post("/api/cache/retry-incomplete")
@@ -621,10 +676,11 @@ async def api_retry_all_incomplete() -> dict[str, Any]:
 
 @app.delete("/api/cache/{book_id}/{volume_index}")
 async def api_delete_cache(book_id: str, volume_index: int) -> dict[str, Any]:
-    if manager.running:
-        raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请暂停/取消或等待完成后再删除缓存")
+    b_id = book_id.strip()
+    if manager.is_volume_protected(b_id, volume_index):
+        raise HTTPException(status_code=409, detail="该卷正在下载或等待队列中，请等待完成或取消后再删除")
     try:
-        deleted = manager.store.delete_volume_cache(book_id.strip(), volume_index)
+        deleted = await asyncio.to_thread(manager.store.delete_volume_cache, b_id, volume_index)
         return {"ok": deleted}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -670,31 +726,35 @@ async def api_browse_dir() -> dict[str, Any]:
 
 @app.post("/api/repack")
 async def api_repack(req: RepackRequest) -> dict[str, Any]:
+    b_id = req.book_id.strip()
+    if manager.is_volume_downloading(b_id, req.volume_index):
+        raise HTTPException(status_code=409, detail="该卷正在下载中，请等待本卷下载完成后再重打包")
     try:
-        res = build_volume_epub(
+        res = await asyncio.to_thread(
+            build_volume_epub,
             manager.store,
-            req.book_id,
+            b_id,
             req.volume_index,
             Path(manager.config.out_dir),
-            allow_incomplete=req.allow_incomplete,
-            text_convert=manager.config.text_convert,
+            req.allow_incomplete,
+            manager.config.text_convert,
         )
         if res.verified:
-            chaps = manager.store.get_chapters(req.book_id, req.volume_index)
+            chaps = manager.store.get_chapters(b_id, req.volume_index)
             all_chaps_done = bool(chaps) and all(
                 c.status == "done" and bool(c.content_path) and Path(c.content_path).exists() for c in chaps
             )
             if not req.allow_incomplete or all_chaps_done:
-                vol = manager.store.get_volume(req.book_id, req.volume_index)
+                vol = manager.store.get_volume(b_id, req.volume_index)
                 if vol:
                     manager.store.upsert_volume(
-                        book_id=req.book_id,
+                        book_id=b_id,
                         volume_index=req.volume_index,
                         volume_name=vol["volume_name"],
                         status="done",
                         epub_path=str(res.epub_path),
                     )
-                manager.bookshelf.mark_volume_downloaded(req.book_id, req.volume_index)
+                manager.bookshelf.mark_volume_downloaded(b_id, req.volume_index)
         return {
             "ok": True,
             "epub_path": str(res.epub_path),
