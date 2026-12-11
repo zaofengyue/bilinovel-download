@@ -876,6 +876,7 @@
           <div class="book-actions">
             ${primaryBtn}
             <button class="secondary" onclick="openBookInDownload('${b.book_id}')">选卷</button>
+            <button class="secondary btn-icon" onclick="openShelfBookDir('${b.book_id}')" title="打开本书下载文件夹">📁</button>
             <button class="danger btn-icon" data-title="${escapeHtml(b.title)}" onclick="removeFromShelf('${b.book_id}', this.dataset.title)" title="从书架移除">✕</button>
           </div>
         </div>
@@ -971,6 +972,12 @@
     document.getElementById('bookId').value = bookId;
     switchTab('download');
     queryCatalog();
+  }
+
+  async function openShelfBookDir(bookId) {
+    const resp = await fetch(`/api/bookshelf/open-dir/${encodeURIComponent(bookId)}`, { method: 'POST' });
+    const data = await resp.json();
+    if (!resp.ok) return alert(data.detail || '无法打开本书文件夹');
   }
 
   async function repack(bookId, volumeIndex) {

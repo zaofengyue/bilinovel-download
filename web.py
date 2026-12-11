@@ -20,8 +20,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core.bookshelf import BookshelfStore
-from core.config import AppConfig, BASE_DIR, RESOURCE_DIR, parse_volume_spec
-from core.epub_builder import VALID_CONVERT_MODES, build_volume_epub
+from core.config import AppConfig, BASE_DIR, RESOURCE_DIR, parse_volume_spec, sanitize_filename
+from core.epub_builder import VALID_CONVERT_MODES, _convert_text, _get_converter, build_volume_epub
 from core.image_downloader import validate_and_normalize_image
 from core.scraper import BiliNovelScraper
 from core.storage import StateStore
@@ -861,6 +861,48 @@ async def api_bookshelf_check_updates() -> dict[str, Any]:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/bookshelf/open-dir/{book_id}")
+async def api_bookshelf_open_dir(book_id: str) -> dict[str, Any]:
+    b_id = book_id.strip()
+    target_dir: Path | None = None
+
+    # 1. Prefer the exact directory of an already-built EPUB recorded in cache
+    for r in manager.store.list_cached_volumes():
+        if str(r.get("book_id")) == b_id and r.get("epub_path"):
+            parent = Path(str(r["epub_path"])).parent
+            if parent.is_dir():
+                target_dir = parent
+                break
+
+    # 2. Match download/<book_title>/ (including OpenCC-converted title variants)
+    if target_dir is None:
+        book_info = manager.bookshelf.get_book(b_id) or manager.store.get_book(b_id)
+        title = (book_info.get("title") or "").strip() if book_info else ""
+        if title:
+            out_root = Path(manager.config.out_dir)
+            candidates: list[str] = [title]
+            for mode in (manager.config.text_convert, "t2s", "tw2sp", "s2t"):
+                if mode and mode != "none":
+                    try:
+                        conv = _convert_text(title, _get_converter(mode))
+                        if conv and conv not in candidates:
+                            candidates.append(conv)
+                    except Exception:
+                        pass
+            for cand in candidates:
+                cand_dir = out_root / sanitize_filename(cand)
+                if cand_dir.is_dir():
+                    target_dir = cand_dir
+                    break
+
+    if target_dir is None:
+        raise HTTPException(status_code=404, detail="该书尚未在下载目录生成文件夹，请先下载至少一卷")
+
+    if sys.platform == "win32":
+        os.startfile(str(target_dir))
+    return {"ok": True, "path": str(target_dir)}
 
 
 @app.post("/api/bookshelf/download-new")
