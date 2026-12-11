@@ -562,10 +562,20 @@
     pollState();
   }
 
+  let lastLogsSig = '';
+  let lastReportsSig = '';
+  let pollTimer = null;
+
   async function pollState() {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    let nextDelay = 3000;
     try {
       const resp = await fetch('/api/tasks/state');
       const st = await resp.json();
+      nextDelay = st.running ? 1000 : 3000;
 
       const btnStart = document.getElementById('btnStart');
       btnStart.disabled = false;
@@ -651,31 +661,42 @@
         document.title = '哔哩轻小说 EPUB 下载器';
       }
 
-      const logBox = document.getElementById('logBox');
-      const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
-      logBox.innerHTML = (st.logs || []).map(l =>
-        `<div class="log-${l.level}">[${l.ts}] [${l.level.toUpperCase()}] ${escapeHtml(l.message)}</div>`
-      ).join('');
-      if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+      const logs = st.logs || [];
+      const firstLog = logs.length ? logs[0] : null;
+      const lastLog = logs.length ? logs[logs.length - 1] : null;
+      const logsSig = `${logs.length}|${firstLog ? firstLog.ts + firstLog.message : ''}|${lastLog ? lastLog.ts + lastLog.message : ''}`;
+      if (logsSig !== lastLogsSig) {
+        lastLogsSig = logsSig;
+        const logBox = document.getElementById('logBox');
+        const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
+        logBox.innerHTML = logs.map(l =>
+          `<div class="log-${l.level}">[${l.ts}] [${l.level.toUpperCase()}] ${escapeHtml(l.message)}</div>`
+        ).join('');
+        if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+      }
 
-      const reportBox = document.getElementById('reportBox');
       const visibleReports = isDismissedIdle ? [] : reports;
-      reportBox.innerHTML = visibleReports.map(r => {
-        const skippedDead = Number(r.skipped_dead_images || 0);
-        const badge = r.is_complete
-          ? (skippedDead > 0
-            ? `<span class="badge badge-done">已打包（跳过 ${skippedDead} 张404图）</span>`
-            : `<span class="badge badge-done">完整并已自检</span>`)
-          : `<span class="badge badge-inc">有失败项（未打包）</span>`;
-        const extra = r.epub_path
-          ? `<div class="subtitle">EPUB: ${escapeHtml(r.epub_path)}</div>`
-          : `<div class="subtitle">失败章节: ${r.failed_chapters.length}，失败图片: ${r.failed_images.length} — 可直接再次点击「开始下载」重试失败项</div>`;
-        return `<div style="padding:8px 0;border-top:1px solid var(--border);">
-          <strong>${escapeHtml(r.book_title)} - ${escapeHtml(r.volume_name)}</strong> ${badge}
-          <span class="subtitle" style="margin-left:8px;">章节 ${r.done_chapters}/${r.total_chapters} · 图片 ${r.done_images}/${r.total_images}</span>
-          ${extra}
-        </div>`;
-      }).join('');
+      const reportsSig = JSON.stringify(visibleReports);
+      if (reportsSig !== lastReportsSig) {
+        lastReportsSig = reportsSig;
+        const reportBox = document.getElementById('reportBox');
+        reportBox.innerHTML = visibleReports.map(r => {
+          const skippedDead = Number(r.skipped_dead_images || 0);
+          const badge = r.is_complete
+            ? (skippedDead > 0
+              ? `<span class="badge badge-done">已打包（跳过 ${skippedDead} 张404图）</span>`
+              : `<span class="badge badge-done">完整并已自检</span>`)
+            : `<span class="badge badge-inc">有失败项（未打包）</span>`;
+          const extra = r.epub_path
+            ? `<div class="subtitle">EPUB: ${escapeHtml(r.epub_path)}</div>`
+            : `<div class="subtitle">失败章节: ${r.failed_chapters.length}，失败图片: ${r.failed_images.length} — 可直接再次点击「开始下载」重试失败项</div>`;
+          return `<div style="padding:8px 0;border-top:1px solid var(--border);">
+            <strong>${escapeHtml(r.book_title)} - ${escapeHtml(r.volume_name)}</strong> ${badge}
+            <span class="subtitle" style="margin-left:8px;">章节 ${r.done_chapters}/${r.total_chapters} · 图片 ${r.done_images}/${r.total_images}</span>
+            ${extra}
+          </div>`;
+        }).join('');
+      }
 
       // Sync newly completed volumes into the currently displayed catalog grid (updates '已下' & '仅选未下')
       if (currentCatalogBookId && reports.length > 0) {
@@ -705,7 +726,10 @@
           loadBookshelf();
         }
       }
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+      pollTimer = setTimeout(pollState, nextDelay);
+    }
   }
 
   async function loadCache(showFeedback = false) {
@@ -1101,7 +1125,6 @@
     if (e.key === 'Enter') addBookToShelf();
   });
 
-  setInterval(pollState, 1200);
   pollState();
 </script>
 </body>

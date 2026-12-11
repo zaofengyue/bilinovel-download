@@ -12,8 +12,8 @@ from bs4 import BeautifulSoup
 from .browser import BrowserSession
 from .config import AppConfig
 from .epub_builder import EpubBuildResult, build_volume_epub
-from .image_downloader import ImageDownloader
-from .storage import ChapterRecord, StateStore, atomic_write_text
+from .image_downloader import ImageDownloader, validate_and_normalize_image
+from .storage import ChapterRecord, StateStore, atomic_write_bytes, atomic_write_text
 from .text_cleaner import (
     HTML_PARSER,
     clean_chapter_page_html,
@@ -465,6 +465,20 @@ class BiliNovelScraper:
                 pause_event=pause_event,
             )
 
+            # Best-effort cover fallback: if primary cover '000' failed (e.g. 404) or absent,
+            # try fetching the book homepage cover once so the EPUB still has a valid cover.
+            if catalog.cover_url and not (cancel_event and cancel_event.is_set()):
+                cur_imgs = self.store.get_images(book_id, volume_index)
+                has_done_cover = any(
+                    i.image_key in ("000", "cover_fallback")
+                    and i.status == "done"
+                    and i.local_path
+                    and Path(i.local_path).exists()
+                    for i in cur_imgs
+                )
+                if not has_done_cover:
+                    await self._try_fetch_fallback_cover(book_id, volume_index, catalog.cover_url)
+
         # Build completion report
         report = self._build_report(book_id, catalog.title, volume_index, vol.volume_name, all_warnings)
 
@@ -613,6 +627,39 @@ class BiliNovelScraper:
             raise ValueError("章节所有分页清洗后内容均为空")
 
         return combined, page_no, warnings, next_chap_url
+
+    async def _try_fetch_fallback_cover(self, book_id: str, volume_index: int, cover_url: str) -> None:
+        """Best-effort fetch of catalog.cover_url as 'cover_fallback' when cover '000' is missing/404."""
+        try:
+            raw: bytes | None = None
+            try:
+                import httpx
+
+                cookie_str, ua = await self.browser.get_cookies_header()
+                headers = {"User-Agent": ua, "Referer": self.origin + "/"}
+                if cookie_str:
+                    headers["Cookie"] = cookie_str
+                async with httpx.AsyncClient(headers=headers, timeout=15.0, follow_redirects=True, http2=False) as client:
+                    resp = await client.get(cover_url)
+                    resp.raise_for_status()
+                    raw = resp.content
+            except Exception:
+                try:
+                    raw = await self.browser.fetch_binary_via_browser(cover_url)
+                except Exception:
+                    raw = None
+            if not raw:
+                return
+            final_bytes, ext, mime, w, h = validate_and_normalize_image(raw)
+            img_dir = self.store.volume_dir(book_id, volume_index) / "images"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            dest = img_dir / f"cover_fallback{ext}"
+            atomic_write_bytes(dest, final_bytes)
+            self.store.register_image(book_id, volume_index, cover_url, preferred_key="cover_fallback")
+            self.store.mark_image_done(book_id, volume_index, "cover_fallback", str(dest), mime, w, h)
+            self._log("info", f"已使用书籍主页封面作为本卷兜底封面: {cover_url}")
+        except Exception:
+            pass
 
     def _build_report(
         self,

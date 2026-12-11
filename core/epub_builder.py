@@ -69,10 +69,14 @@ p {
   text-align: center;
   margin: 0.8em 0;
   text-indent: 0;
+  page-break-inside: avoid;
+  break-inside: avoid;
 }
 .illus img {
   max-width: 100%;
+  max-height: 92vh;
   height: auto;
+  object-fit: contain;
 }
 """
 
@@ -413,12 +417,20 @@ def build_volume_epub(
     nav_items: list[tuple[str, str]] = []
     text_files: list[tuple[str, str]] = []  # (archive_path_under_OEBPS, xhtml_content)
 
-    # Cover page
+    # Cover page (prefer '000', fallback to 'cover_fallback' or first available image if '000' 404'd)
     cover_img_id: str | None = None
     has_cover_page = False
+    chosen_cover_key: str | None = None
     if "000" in img_map:
-        fname, _, _, w, h = img_map["000"]
-        cover_img_id = "img_000"
+        chosen_cover_key = "000"
+    elif "cover_fallback" in img_map:
+        chosen_cover_key = "cover_fallback"
+    elif img_map:
+        chosen_cover_key = sorted(img_map.keys())[0]
+
+    if chosen_cover_key is not None:
+        fname, _, _, w, h = img_map[chosen_cover_key]
+        cover_img_id = f"img_{chosen_cover_key}"
         has_cover_page = True
         manifest_items.append(("cover.xhtml", "Text/cover.xhtml", "application/xhtml+xml"))
         spine_ids.append("cover.xhtml")

@@ -54,8 +54,25 @@ class TaskManager:
         self.current_job: dict[str, str] | None = None
         self.active_volume: tuple[str, int] | None = None
         self.pending_queue: deque[dict[str, str]] = deque()
+        self._catalog_cache: dict[tuple[str, str], tuple[float, Any]] = {}
+        self._catalog_cache_ttl: float = 300.0  # 5 minutes
         self._scraper_lock = asyncio.Lock()
         self._notify_cb = None
+
+    def get_cached_catalog(self, book_id: str):
+        key = (self.config.normalized_origin(), str(book_id).strip())
+        entry = self._catalog_cache.get(key)
+        if not entry:
+            return None
+        ts, cat = entry
+        if time.monotonic() - ts > self._catalog_cache_ttl:
+            self._catalog_cache.pop(key, None)
+            return None
+        return cat
+
+    def set_cached_catalog(self, book_id: str, cat) -> None:
+        key = (self.config.normalized_origin(), str(book_id).strip())
+        self._catalog_cache[key] = (time.monotonic(), cat)
 
     def get_protected_volumes(self) -> set[tuple[str, int]]:
         """Volumes currently being downloaded or queued (must not be deleted mid-run)."""
@@ -164,6 +181,7 @@ class TaskManager:
             )
             try:
                 cat = await scraper.fetch_catalog(book_id)
+                self.set_cached_catalog(book_id, cat)
                 done_vols: set[int] = set()
                 shelf_book = self.bookshelf.get_book(book_id)
                 if shelf_book:
@@ -274,7 +292,12 @@ class TaskManager:
                                 b_id = job["book_id"]
                                 v_spec = job["volumes"]
                                 try:
-                                    cat = await scraper.fetch_catalog(b_id)
+                                    cat = self.get_cached_catalog(b_id)
+                                    if cat is not None:
+                                        self.add_log("info", f"命中近期目录缓存，跳过重复抓取目录: 《{cat.title}》")
+                                    else:
+                                        cat = await scraper.fetch_catalog(b_id)
+                                        self.set_cached_catalog(b_id, cat)
                                     # Sync latest volume count if book is on bookshelf
                                     if self.bookshelf.get_book(b_id):
                                         self.bookshelf.upsert_book(
@@ -407,6 +430,39 @@ class TaskManager:
                 pass
 
     async def add_to_bookshelf(self, book_id: str) -> dict[str, Any]:
+        cached_cat = self.get_cached_catalog(book_id)
+        if cached_cat is not None:
+            # Reuse fresh catalog cache instantly without launching a browser
+            if cached_cat.cover_url and not self.bookshelf.cover_path(book_id).exists():
+                try:
+                    import httpx
+
+                    headers = {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                        "Referer": self.config.normalized_origin() + "/",
+                    }
+                    async with httpx.AsyncClient(headers=headers, timeout=12.0, follow_redirects=True, http2=False) as client:
+                        resp = await client.get(cached_cat.cover_url)
+                        resp.raise_for_status()
+                        final_bytes, _, _, _, _ = validate_and_normalize_image(resp.content)
+                        self.bookshelf.save_cover(book_id, final_bytes)
+                except Exception:
+                    pass
+            cached_done = [
+                int(r["volume_index"])
+                for r in self.store.list_cached_volumes()
+                if str(r["book_id"]) == str(book_id) and r["status"] == "done"
+            ]
+            return self.bookshelf.upsert_book(
+                book_id=book_id,
+                title=cached_cat.title,
+                author=cached_cat.author,
+                publisher=cached_cat.publisher,
+                latest_volume_count=len(cached_cat.volumes),
+                cover_url=cached_cat.cover_url,
+                initial_downloaded=cached_done,
+            )
+
         if self.running:
             raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再操作书架")
         async with self._scraper_lock:
@@ -418,6 +474,7 @@ class TaskManager:
             )
             try:
                 cat = await scraper.fetch_catalog(book_id)
+                self.set_cached_catalog(book_id, cat)
                 await self._fetch_cover_thumbnail(scraper, book_id, cat.cover_url)
                 # Sync any already-done volumes from local cache if present
                 cached_done = [
@@ -456,6 +513,7 @@ class TaskManager:
                     b_id = b["book_id"]
                     try:
                         cat = await scraper.fetch_catalog(b_id)
+                        self.set_cached_catalog(b_id, cat)
                         await self._fetch_cover_thumbnail(scraper, b_id, cat.cover_url)
                         self.bookshelf.upsert_book(
                             book_id=b_id,
