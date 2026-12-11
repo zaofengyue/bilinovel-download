@@ -728,6 +728,7 @@
       }
     } catch (e) {
     } finally {
+      if (pollTimer) clearTimeout(pollTimer);
       pollTimer = setTimeout(pollState, nextDelay);
     }
   }

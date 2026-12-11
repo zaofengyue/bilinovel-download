@@ -266,6 +266,17 @@ class BiliNovelScraper:
                 matched = next((t for t in chap_titles if any(k in t for k in exact_names)), "")
                 color_chapter_title = matched
 
+        # Always ensure book metadata exists in SQLite (guards against cache deletion while catalog is cached in memory)
+        self.store.upsert_book(
+            book_id=book_id,
+            title=catalog.title,
+            author=catalog.author,
+            publisher=catalog.publisher,
+            brief=catalog.brief,
+            tags=catalog.tags,
+            cover_url=catalog.cover_url,
+        )
+
         self.store.upsert_volume(
             book_id=book_id,
             volume_index=volume_index,
@@ -476,7 +487,11 @@ class BiliNovelScraper:
                     and Path(i.local_path).exists()
                     for i in cur_imgs
                 )
-                if not has_done_cover:
+                already_dead_same_url = any(
+                    i.url == catalog.cover_url and _is_permanent_image_not_found_error(i.error or "")
+                    for i in cur_imgs
+                )
+                if not has_done_cover and not already_dead_same_url:
                     await self._try_fetch_fallback_cover(book_id, volume_index, catalog.cover_url)
 
         # Build completion report
@@ -651,13 +666,13 @@ class BiliNovelScraper:
             if not raw:
                 return
             final_bytes, ext, mime, w, h = validate_and_normalize_image(raw)
+            actual_key = self.store.register_image(book_id, volume_index, cover_url, preferred_key="cover_fallback")
             img_dir = self.store.volume_dir(book_id, volume_index) / "images"
             img_dir.mkdir(parents=True, exist_ok=True)
-            dest = img_dir / f"cover_fallback{ext}"
+            dest = img_dir / f"{actual_key}{ext}"
             atomic_write_bytes(dest, final_bytes)
-            self.store.register_image(book_id, volume_index, cover_url, preferred_key="cover_fallback")
-            self.store.mark_image_done(book_id, volume_index, "cover_fallback", str(dest), mime, w, h)
-            self._log("info", f"已使用书籍主页封面作为本卷兜底封面: {cover_url}")
+            self.store.mark_image_done(book_id, volume_index, actual_key, str(dest), mime, w, h)
+            self._log("info", f"已使用书籍主页封面作为本卷兜底封面 [{actual_key}]: {cover_url}")
         except Exception:
             pass
 

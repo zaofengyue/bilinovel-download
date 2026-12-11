@@ -866,6 +866,8 @@ async def api_bookshelf_check_updates() -> dict[str, Any]:
 @app.post("/api/bookshelf/open-dir/{book_id}")
 async def api_bookshelf_open_dir(book_id: str) -> dict[str, Any]:
     b_id = book_id.strip()
+    if not b_id.isdigit():
+        raise HTTPException(status_code=400, detail="无效的书号")
     target_dir: Path | None = None
 
     # 1. Prefer the exact directory of an already-built EPUB recorded in cache
