@@ -21,18 +21,26 @@ BLOCKED_URL_PATTERNS = (
     "pagead2.",
 )
 
-# Generic titles/snippets indicating a Cloudflare challenge, rate-limit, or access-restricted page
-VERIFICATION_MARKERS = (
+# Interactive human-verification / access-denied markers (must pause for user intervention)
+CHALLENGE_MARKERS = (
     "Access denied",
     "Just a moment...",
     "Attention Required! | Cloudflare",
-    "Cloudflare Ray ID",
     "challenge-platform",
     "Checking if the site connection is secure",
-    "Error 1015",
-    "Error 521",
-    "429 Too Many Requests",
     "请完成安全验证",
+)
+
+# Pure rate-limit markers (safe to auto-cooldown and retry without manual click)
+RATE_LIMIT_MARKERS = (
+    "429 Too Many Requests",
+    "Error 1015",
+)
+
+# Combined generic titles/snippets indicating a Cloudflare challenge, rate-limit, or access-restricted page
+VERIFICATION_MARKERS = CHALLENGE_MARKERS + RATE_LIMIT_MARKERS + (
+    "Cloudflare Ray ID",
+    "Error 521",
 )
 
 # Single-shot JS executed inside the browser to:
@@ -284,12 +292,21 @@ class BrowserSession:
             )
         return delay
 
+    def _has_challenge_marker(self, html: str, title: str) -> bool:
+        combined = f"{title}\n{html[:4000]}"
+        return any(marker in combined for marker in CHALLENGE_MARKERS)
+
     def _has_verification_marker(self, html: str, title: str) -> bool:
         combined = f"{title}\n{html[:4000]}"
         return any(marker in combined for marker in VERIFICATION_MARKERS)
 
     def _is_pure_rate_limit(self, html: str, title: str, status: int | None = None) -> bool:
-        return status in (429, 503) and not self._has_verification_marker(html, title)
+        if self._has_challenge_marker(html, title):
+            return False
+        if status in (429, 503):
+            return True
+        combined = f"{title}\n{html[:4000]}"
+        return any(marker in combined for marker in RATE_LIMIT_MARKERS)
 
     async def _is_blocked_or_challenge(self, html: str, title: str, status: int | None = None) -> bool:
         if status in (403, 429, 503, 520, 521, 522, 525):
