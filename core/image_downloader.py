@@ -96,6 +96,7 @@ class ImageDownloader:
         on_progress: Callable[[int, int], None] | None = None,
         cancel_event: asyncio.Event | None = None,
         pause_event: asyncio.Event | None = None,
+        referer_origin: str | None = None,
     ) -> tuple[int, int]:
         """
         Download and verify all pending/failed images for a volume.
@@ -123,9 +124,10 @@ class ImageDownloader:
             return done_count, 0
 
         cookie_str, ua = await self.browser.get_cookies_header()
+        ref_base = (referer_origin or self.config.normalized_origin()).rstrip("/")
         headers = {
             "User-Agent": ua,
-            "Referer": self.config.normalized_origin() + "/",
+            "Referer": ref_base + "/",
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         }
         if cookie_str:
@@ -208,6 +210,7 @@ class ImageDownloader:
                                 prefer_browser_first=prefer_browser_first,
                                 wait_rate_limit=_wait_rate_limit,
                                 on_429=_trigger_429_cooldown,
+                                referer_origin=ref_base,
                             )
                             dest = img_dir / f"{rec.image_key}{ext}"
                             atomic_write_bytes(dest, final_bytes)
@@ -278,6 +281,7 @@ class ImageDownloader:
         prefer_browser_first: bool = False,
         wait_rate_limit: Callable[[], object] | None = None,
         on_429: Callable[[str | None, int], float] | None = None,
+        referer_origin: str | None = None,
     ) -> tuple[bytes, str, str, int, int]:
         """Fetch AND strictly validate image inside the retry loop with shared 429 cooldown handling."""
         candidate_urls = self._candidate_urls(url)
@@ -291,7 +295,7 @@ class ImageDownloader:
                 try:
                     if wait_rate_limit:
                         await wait_rate_limit()
-                    raw = await self.browser.fetch_binary_via_browser(target_url)
+                    raw = await self.browser.fetch_binary_via_browser(target_url, referer_origin=referer_origin)
                     return validate_and_normalize_image(raw)
                 except Exception as e:
                     browser_err = e

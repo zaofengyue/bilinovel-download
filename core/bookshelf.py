@@ -6,12 +6,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .config import is_valid_book_key, split_book_key
 from .storage import atomic_write_bytes, atomic_write_text
 
 
 def _validate_book_id(book_id: str) -> str:
     bid = str(book_id or "").strip()
-    if not bid.isdigit():
+    if not is_valid_book_key(bid):
         raise ValueError(f"无效的书号: {book_id!r}")
     return bid
 
@@ -140,8 +141,11 @@ class BookshelfStore:
         done_set = {int(v) for v in entry.get("downloaded_volumes", []) if int(v) > 0}
         missing = [v for v in range(1, total + 1) if v not in done_set]
         done_in_range = sum(1 for v in range(1, total + 1) if v in done_set)
+        source, raw_book_id = split_book_key(book_id)
         return {
             **entry,
+            "source": source,
+            "raw_book_id": raw_book_id,
             "has_cover": self.cover_path(book_id).exists(),
             "downloaded_count": done_in_range,
             "missing_volumes": missing,

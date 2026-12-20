@@ -293,6 +293,13 @@ def clean_chapter_page_html(
             continue
 
         img_key = register_image(img_url)
+        if not img_key:
+            # Image skipped intentionally (e.g. TXT-only fast download mode)
+            if parent and _is_sole_image_parent(parent, img):
+                parent.decompose()
+            else:
+                img.decompose()
+            continue
         image_urls.append(img_url)
 
         if is_cover_first_image and img_key == "000":

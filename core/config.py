@@ -2,10 +2,50 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+SOURCE_LINOVELIB = "linovelib"
+SOURCE_WENKU8 = "wenku8"
+VALID_SOURCES = (SOURCE_LINOVELIB, SOURCE_WENKU8)
+VALID_EXPORT_FORMATS = ("epub", "txt", "both")
+_BOOK_KEY_RE = re.compile(r"^(?:w_)?\d+$")
+
+
+def normalize_source(source: str | None) -> str:
+    s = (source or SOURCE_LINOVELIB).strip().lower()
+    if s in VALID_SOURCES:
+        return s
+    return SOURCE_LINOVELIB
+
+
+def is_valid_book_key(book_key: str | None) -> bool:
+    return bool(_BOOK_KEY_RE.match(str(book_key or "").strip()))
+
+
+def make_book_key(source: str | None, raw_id: str) -> str:
+    """Build internal unique book key: linovelib stays numeric ('2704'), wenku8 uses 'w_2704'."""
+    rid = str(raw_id or "").strip()
+    if rid.startswith("w_") and rid[2:].isdigit():
+        return rid
+    if not rid.isdigit():
+        raise ValueError(f"书号必须为纯数字，收到: {raw_id!r}")
+    if normalize_source(source) == SOURCE_WENKU8:
+        return f"w_{rid}"
+    return rid
+
+
+def split_book_key(book_key: str) -> tuple[str, str]:
+    """Split internal book key into (source, raw_numeric_id)."""
+    key = str(book_key or "").strip()
+    if not is_valid_book_key(key):
+        raise ValueError(f"无效的书号: {book_key!r}")
+    if key.startswith("w_"):
+        return SOURCE_WENKU8, key[2:]
+    return SOURCE_LINOVELIB, key
 
 
 def _app_root() -> Path:
@@ -40,7 +80,11 @@ def _resolve_portable_path(raw: str, default_rel: str) -> str:
 class AppConfig:
     # Target BiliNovel domain (supports linovelib.com / bilinovel.com / bilinovel.net / tw.linovelib.com)
     site_origin: str = "https://www.linovelib.com"
-    # Novel text OpenCC conversion during EPUB build: "none" | "t2s" | "tw2sp" | "s2t"
+    # Target Wenku8 domain (supports www.wenku8.net / www.wenku8.com / custom)
+    wenku8_origin: str = "https://www.wenku8.net"
+    # Default export format: "epub" | "txt" | "both"
+    export_format: str = "epub"
+    # Novel text OpenCC conversion during EPUB/TXT build: "none" | "t2s" | "tw2sp" | "s2t"
     text_convert: str = "none"
     out_dir: str = "download"
     cache_dir: str = "data/cache" if getattr(sys, "frozen", False) else "cache"
@@ -78,6 +122,16 @@ class AppConfig:
         if not origin.startswith(("http://", "https://")):
             origin = "https://" + origin
         return origin
+
+    def normalized_wenku8_origin(self) -> str:
+        origin = (self.wenku8_origin or "https://www.wenku8.net").strip().rstrip("/")
+        if not origin.startswith(("http://", "https://")):
+            origin = "https://" + origin
+        return origin
+
+    def normalized_export_format(self) -> str:
+        fmt = (self.export_format or "epub").strip().lower()
+        return fmt if fmt in VALID_EXPORT_FORMATS else "epub"
 
     def ensure_dirs(self) -> None:
         Path(self.out_dir).mkdir(parents=True, exist_ok=True)

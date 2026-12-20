@@ -377,12 +377,13 @@ class BrowserSession:
         finally:
             self._page_pool.put_nowait(page)
 
-    async def fetch_binary_via_browser(self, url: str) -> bytes:
+    async def fetch_binary_via_browser(self, url: str, referer_origin: str | None = None) -> bytes:
         """Fallback: fetch an image binary via Playwright's APIRequestContext (shares browser cookies, bypasses CORS)."""
         await self.start()
         assert self._context is not None
+        ref_base = (referer_origin or self.config.normalized_origin()).rstrip("/")
         headers = {
-            "Referer": self.config.normalized_origin() + "/",
+            "Referer": ref_base + "/",
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         }
         resp = await self._context.request.get(

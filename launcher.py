@@ -59,6 +59,8 @@ def _run_smoke_test() -> int:
     import uvicorn  # noqa: F401
     from opencc import OpenCC
     from core.text_cleaner import RUBBISH_SECRET_MAP
+    from core.txt_exporter import build_volume_txt as _txt  # noqa: F401
+    from core.wenku8 import Wenku8Scraper as _wk  # noqa: F401
     from web import app as _app  # noqa: F401
 
     assert (RESOURCE_DIR / "static" / "index.html").exists(), "Missing static/index.html"

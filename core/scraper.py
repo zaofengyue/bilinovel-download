@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from .browser import BrowserSession
-from .config import AppConfig
+from .config import AppConfig, SOURCE_LINOVELIB
 from .epub_builder import EpubBuildResult, build_volume_epub
 from .image_downloader import ImageDownloader, validate_and_normalize_image
 from .storage import ChapterRecord, StateStore, atomic_write_bytes, atomic_write_text
@@ -21,6 +21,7 @@ from .text_cleaner import (
     normalize_image_url,
     validate_repaired_chapter_url,
 )
+from .txt_exporter import TxtBuildResult, build_volume_txt
 
 
 @dataclass
@@ -41,6 +42,8 @@ class BookCatalog:
     tags: list[str]
     cover_url: str | None
     volumes: list[VolumeSummary]
+    source: str = SOURCE_LINOVELIB
+    copyright_removed: bool = False
 
 
 def _is_permanent_image_not_found_error(err: str) -> bool:
@@ -62,14 +65,18 @@ class VolumeDownloadReport:
     failed_images: list[dict[str, str]]
     warnings: list[str]
     epub_result: EpubBuildResult | None = None
+    txt_result: TxtBuildResult | None = None
+    skip_images: bool = False
 
     @property
     def is_complete(self) -> bool:
+        if self.skip_images:
+            return not self.failed_chapters and self.done_chapters == self.total_chapters
         return not self.failed_chapters and not self.failed_images and self.done_chapters == self.total_chapters
 
     @property
     def only_dead_images_failed(self) -> bool:
-        if self.failed_chapters or self.done_chapters != self.total_chapters or not self.failed_images:
+        if self.skip_images or self.failed_chapters or self.done_chapters != self.total_chapters or not self.failed_images:
             return False
         return all(_is_permanent_image_not_found_error(img.get("error", "")) for img in self.failed_images)
 
@@ -298,8 +305,13 @@ class BiliNovelScraper:
         # Repair broken chapter URLs before scraping
         forward_repair_indices = await self._repair_chapter_urls(book_id, volume_index, chap_titles, chap_urls)
 
-        # If there is no color chapter, fall back to book's main page cover as image 000
-        if not color_chapter_title and catalog.cover_url:
+        export_fmt = self.config.normalized_export_format()
+        want_epub = export_fmt in ("epub", "both")
+        want_txt = export_fmt in ("txt", "both")
+        skip_images = not want_epub
+
+        # If there is no color chapter, fall back to book's main page cover as image 000 (skipped in TXT-only mode)
+        if not skip_images and not color_chapter_title and catalog.cover_url:
             self.store.register_image(book_id, volume_index, catalog.cover_url, preferred_key="000")
             self._log("info", "本卷无插图页，已使用书籍主页封面作为本卷封面 (000)")
 
@@ -311,7 +323,8 @@ class BiliNovelScraper:
         progress_lock = asyncio.Lock()
 
         concurrency = 1 if forward_repair_indices else max(1, min(4, int(getattr(self.config, "chapter_concurrency", 2))))
-        self._log("info", f"开始抓取《{catalog.title} - {vol.volume_name}》，共 {total_chaps} 章（并发标签页: {concurrency}）")
+        mode_label = "仅 TXT（跳过插图）" if skip_images else ("EPUB + TXT" if want_txt else "EPUB")
+        self._log("info", f"开始抓取《{catalog.title} - {vol.volume_name}》，共 {total_chaps} 章（格式: {mode_label}，并发标签页: {concurrency}）")
 
         async def _process_chapter(idx: int, rec: ChapterRecord) -> None:
             nonlocal completed_chaps
@@ -379,6 +392,7 @@ class BiliNovelScraper:
                     need_next_chap_url=need_next_chap_url,
                     cancel_event=cancel_event,
                     pause_event=pause_event,
+                    skip_images=skip_images,
                 )
 
                 dest_path = chapters_dir / f"{idx:03d}.html"
@@ -452,8 +466,8 @@ class BiliNovelScraper:
             if not (cancel_event and cancel_event.is_set()):
                 await asyncio.gather(*(_bounded(i, r) for i, r in body_items))
 
-        # Download & verify all registered images
-        if not (cancel_event and cancel_event.is_set()):
+        # Download & verify all registered images (skipped completely in TXT-only mode)
+        if not skip_images and not (cancel_event and cancel_event.is_set()):
             self._log("info", "开始下载并校验本卷插图...")
 
             def _img_prog(done: int, total: int) -> None:
@@ -495,48 +509,77 @@ class BiliNovelScraper:
                     await self._try_fetch_fallback_cover(book_id, volume_index, catalog.cover_url)
 
         # Build completion report
-        report = self._build_report(book_id, catalog.title, volume_index, vol.volume_name, all_warnings)
+        report = self._build_report(book_id, catalog.title, volume_index, vol.volume_name, all_warnings, skip_images=skip_images)
 
-        can_auto_pack = report.is_complete or report.only_dead_images_failed
+        can_auto_pack = report.is_complete or (not skip_images and report.only_dead_images_failed)
         if can_auto_pack and not (cancel_event and cancel_event.is_set()):
-            if report.only_dead_images_failed:
-                dead_cnt = len(report.failed_images)
-                self._log(
-                    "warning",
-                    f"所有章节已完成，仅 {dead_cnt} 张插图为源站 404/410 死链，自动跳过失效图片并构建 EPUB...",
+            epub_path_str: str | None = None
+            if want_epub:
+                if report.only_dead_images_failed:
+                    dead_cnt = len(report.failed_images)
+                    self._log(
+                        "warning",
+                        f"所有章节已完成，仅 {dead_cnt} 张插图为源站 404/410 死链，自动跳过失效图片并构建 EPUB...",
+                    )
+                    report.warnings.append(f"已自动跳过 {dead_cnt} 张源站 404/410 失效插图")
+                else:
+                    self._log("info", "所有章节与插图均已校验通过，开始构建 EPUB...")
+                self._emit_progress(
+                    {
+                        "stage": "packing",
+                        "book_id": book_id,
+                        "volume_index": volume_index,
+                        "current": 1,
+                        "total": 1,
+                        "message": "正在打包并自检 EPUB...",
+                    }
                 )
-                report.warnings.append(f"已自动跳过 {dead_cnt} 张源站 404/410 失效插图")
-            else:
-                self._log("info", "所有章节与插图均已校验通过，开始构建 EPUB...")
-            self._emit_progress(
-                {
-                    "stage": "packing",
-                    "book_id": book_id,
-                    "volume_index": volume_index,
-                    "current": 1,
-                    "total": 1,
-                    "message": "正在打包并自检 EPUB...",
-                }
-            )
-            epub_result = build_volume_epub(
-                self.store,
-                book_id,
-                volume_index,
-                Path(self.config.out_dir),
-                allow_incomplete=report.only_dead_images_failed,
-                text_convert=self.config.text_convert,
-            )
-            report.epub_result = epub_result
+                epub_result = build_volume_epub(
+                    self.store,
+                    book_id,
+                    volume_index,
+                    Path(self.config.out_dir),
+                    allow_incomplete=report.only_dead_images_failed,
+                    text_convert=self.config.text_convert,
+                )
+                report.epub_result = epub_result
+                epub_path_str = str(epub_result.epub_path)
+                self._log(
+                    "info",
+                    f"EPUB 生成并通过自检: {epub_result.epub_path} ({epub_result.chapter_count} 章, {epub_result.image_count} 图)",
+                )
+
+            if want_txt:
+                self._emit_progress(
+                    {
+                        "stage": "packing",
+                        "book_id": book_id,
+                        "volume_index": volume_index,
+                        "current": 1,
+                        "total": 1,
+                        "message": "正在导出 UTF-8 TXT...",
+                    }
+                )
+                txt_result = build_volume_txt(
+                    self.store,
+                    book_id,
+                    volume_index,
+                    Path(self.config.out_dir),
+                    allow_incomplete=False,
+                    text_convert=self.config.text_convert,
+                )
+                report.txt_result = txt_result
+                self._log(
+                    "info",
+                    f"TXT 导出完成: {txt_result.txt_path} ({txt_result.chapter_count} 章, {txt_result.char_count} 字)",
+                )
+
             self.store.upsert_volume(
                 book_id=book_id,
                 volume_index=volume_index,
                 volume_name=vol.volume_name,
                 status="done",
-                epub_path=str(epub_result.epub_path),
-            )
-            self._log(
-                "info",
-                f"EPUB 生成并通过自检: {epub_result.epub_path} ({epub_result.chapter_count} 章, {epub_result.image_count} 图)",
+                epub_path=epub_path_str,
             )
         else:
             self.store.upsert_volume(
@@ -548,7 +591,7 @@ class BiliNovelScraper:
             self._log(
                 "warning",
                 f"本卷未全部成功（失败章节: {len(report.failed_chapters)}, 失败图片: {len(report.failed_images)}），"
-                "暂不打包残缺 EPUB，请使用「重试失败项」继续。",
+                "暂不打包残缺文件，请使用「重试失败项」继续。",
             )
 
         return report
@@ -593,6 +636,7 @@ class BiliNovelScraper:
         need_next_chap_url: bool,
         cancel_event: asyncio.Event | None = None,
         pause_event: asyncio.Event | None = None,
+        skip_images: bool = False,
     ) -> tuple[str, int, list[str], str | None]:
         """Scrape all paginated sub-pages of one chapter."""
         pages_html: list[str] = []
@@ -604,6 +648,8 @@ class BiliNovelScraper:
 
         def _reg_img(url: str) -> str:
             nonlocal first_image_seen
+            if skip_images:
+                return ""
             if is_color_chap and not first_image_seen:
                 first_image_seen = True
                 return self.store.register_image(book_id, volume_index, url, preferred_key="000")
@@ -638,7 +684,7 @@ class BiliNovelScraper:
                 break
 
         combined = "\n".join(p for p in pages_html if p)
-        if not combined.strip() and not (is_color_chap and first_image_seen):
+        if not combined.strip() and not (is_color_chap and (first_image_seen or skip_images)):
             raise ValueError("章节所有分页清洗后内容均为空")
 
         return combined, page_no, warnings, next_chap_url
@@ -683,6 +729,7 @@ class BiliNovelScraper:
         volume_index: int,
         volume_name: str,
         warnings: list[str],
+        skip_images: bool = False,
     ) -> VolumeDownloadReport:
         chapters: list[ChapterRecord] = self.store.get_chapters(book_id, volume_index)
         images = self.store.get_images(book_id, volume_index)
@@ -693,12 +740,16 @@ class BiliNovelScraper:
             for c in chapters
             if c.status != "done"
         ]
-        done_imgs = sum(1 for i in images if i.status == "done")
-        failed_imgs = [
-            {"key": i.image_key, "url": i.url, "error": i.error or "未完成"}
-            for i in images
-            if i.status != "done"
-        ]
+        done_imgs = 0 if skip_images else sum(1 for i in images if i.status == "done")
+        failed_imgs = (
+            []
+            if skip_images
+            else [
+                {"key": i.image_key, "url": i.url, "error": i.error or "未完成"}
+                for i in images
+                if i.status != "done"
+            ]
+        )
 
         return VolumeDownloadReport(
             book_id=book_id,
@@ -708,8 +759,9 @@ class BiliNovelScraper:
             total_chapters=len(chapters),
             done_chapters=done_chaps,
             failed_chapters=failed_chaps,
-            total_images=len(images),
+            total_images=0 if skip_images else len(images),
             done_images=done_imgs,
             failed_images=failed_imgs,
             warnings=warnings,
+            skip_images=skip_images,
         )
