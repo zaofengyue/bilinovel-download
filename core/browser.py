@@ -158,6 +158,7 @@ class BrowserSession:
         self._human_check_lock = asyncio.Lock()
         self._allow_full_resources = False
         self._last_human_check_resolved_at = 0.0
+        self._rate_limit_until = 0.0
 
     def _log(self, level: str, msg: str) -> None:
         if self._on_log:
@@ -265,11 +266,35 @@ class BrowserSession:
         if hi > 0:
             await asyncio.sleep(random.uniform(lo, hi))
 
+    async def _wait_rate_limit(self) -> None:
+        while True:
+            rem = self._rate_limit_until - time.monotonic()
+            if rem <= 0:
+                return
+            await asyncio.sleep(min(0.5, rem))
+
+    def _trigger_rate_limit_cooldown(self, status: int, attempt: int) -> float:
+        delay = min(24.0, 6.0 * attempt + random.uniform(0.5, 2.0))
+        target = time.monotonic() + delay
+        if target > self._rate_limit_until:
+            self._rate_limit_until = target
+            self._log(
+                "warning",
+                f"站点返回 HTTP {status} 限流，所有标签页自动冷却 {delay:.1f}s 后重试（第 {attempt} 次）...",
+            )
+        return delay
+
+    def _has_verification_marker(self, html: str, title: str) -> bool:
+        combined = f"{title}\n{html[:4000]}"
+        return any(marker in combined for marker in VERIFICATION_MARKERS)
+
+    def _is_pure_rate_limit(self, html: str, title: str, status: int | None = None) -> bool:
+        return status in (429, 503) and not self._has_verification_marker(html, title)
+
     async def _is_blocked_or_challenge(self, html: str, title: str, status: int | None = None) -> bool:
         if status in (403, 429, 503, 520, 521, 522, 525):
             return True
-        combined = f"{title}\n{html[:4000]}"
-        return any(marker in combined for marker in VERIFICATION_MARKERS)
+        return self._has_verification_marker(html, title)
 
     async def _handle_human_check(self, url: str, page=None) -> None:
         async with self._human_check_lock:
@@ -302,8 +327,11 @@ class BrowserSession:
         page = await self._page_pool.get()
         try:
             last_err: Exception | None = None
-            for attempt in range(1, self.config.max_retries + 1):
+            auto_rl_attempts = 0
+            max_auto_rl = 3
+            for attempt in range(1, max(self.config.max_retries, 4) + 1):
                 try:
+                    await self._wait_rate_limit()
                     resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
                     status = resp.status if resp is not None else None
                     if wait_selector:
@@ -313,6 +341,11 @@ class BrowserSession:
                             pass
                     title = await page.title()
                     html = await page.content()
+                    if self._is_pure_rate_limit(html, title, status=status) and auto_rl_attempts < max_auto_rl:
+                        auto_rl_attempts += 1
+                        self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts)
+                        await self._wait_rate_limit()
+                        continue
                     if await self._is_blocked_or_challenge(html, title, status=status):
                         await self._handle_human_check(url, page=page)
                         continue
@@ -335,8 +368,11 @@ class BrowserSession:
         page = await self._page_pool.get()
         try:
             last_err: Exception | None = None
-            for attempt in range(1, self.config.max_retries + 1):
+            auto_rl_attempts = 0
+            max_auto_rl = 3
+            for attempt in range(1, max(self.config.max_retries, 4) + 1):
                 try:
+                    await self._wait_rate_limit()
                     resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
                     status = resp.status if resp is not None else None
                     # Wait for #TextContent to render (handles dynamic styles/scripts cleanly without blind sleep)
@@ -351,6 +387,11 @@ class BrowserSession:
                     if not data.get("found"):
                         title = str(data.get("title") or "")
                         full_html = str(data.get("fullHtml") or "")
+                        if self._is_pure_rate_limit(full_html, title, status=status) and auto_rl_attempts < max_auto_rl:
+                            auto_rl_attempts += 1
+                            self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts)
+                            await self._wait_rate_limit()
+                            continue
                         if await self._is_blocked_or_challenge(full_html, title, status=status):
                             await self._handle_human_check(url, page=page)
                             continue

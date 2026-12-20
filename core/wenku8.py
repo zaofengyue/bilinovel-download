@@ -484,6 +484,8 @@ class Wenku8Scraper:
         self._cookies_injected = False
         self._prefer_browser = False
         self._http_client = None
+        self._dispatch_lock = asyncio.Lock()
+        self._last_dispatch_at = 0.0
 
     def _log(self, level: str, msg: str) -> None:
         if self._on_log:
@@ -549,8 +551,19 @@ class Wenku8Scraper:
             except Exception:
                 pass
 
+    async def _stagger_dispatch(self) -> None:
+        """Keep a gentle spacing between Wenku8 request starts so concurrent tabs don't burst into 429."""
+        async with self._dispatch_lock:
+            now = asyncio.get_running_loop().time()
+            gap = random.uniform(0.6, 1.2)
+            wait_s = (self._last_dispatch_at + gap) - now
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+            self._last_dispatch_at = asyncio.get_running_loop().time()
+
     async def _fetch_html(self, url: str) -> str:
         """Try lightweight httpx first (with persisted cookies); once 403/CF is hit, switch to browser directly."""
+        await self._stagger_dispatch()
         if not self._prefer_browser:
             saved_cookies, saved_ua = load_wenku8_cookies()
             headers = {
@@ -832,10 +845,6 @@ class Wenku8Scraper:
                 dest_path = chapters_dir / f"{idx:03d}.html"
                 atomic_write_text(dest_path, chap_html)
                 self.store.mark_chapter_done(book_key, volume_index, idx, str(dest_path), 1, warns)
-
-                lo = max(0.2, min(0.8, float(self.config.min_interval_sec) * 0.4))
-                hi = max(lo, min(1.5, float(self.config.max_interval_sec) * 0.5))
-                await asyncio.sleep(random.uniform(lo, hi))
 
                 async with progress_lock:
                     all_warnings.extend(warns)
