@@ -378,14 +378,12 @@
         </div>
         <div class="field">
           <label>哔哩轻小说域名</label>
-          <select id="cfgOriginSelect" onchange="onOriginSelectChange()">
+          <select id="cfgOriginSelect">
             <option value="https://www.linovelib.com">主站 (www.linovelib.com)</option>
             <option value="https://www.bilinovel.com">备用 1 (www.bilinovel.com)</option>
             <option value="https://www.bilinovel.net">备用 2 (www.bilinovel.net)</option>
             <option value="https://tw.linovelib.com">繁体站 (tw.linovelib.com)</option>
-            <option value="__custom__">自定义域名...</option>
           </select>
-          <input id="cfgOriginCustom" type="text" class="hidden" placeholder="输入完整域名，如 https://www.xxx.com" style="margin-top: 8px;" />
         </div>
         <div class="field">
           <label>小说正文简繁转换</label>
@@ -1161,32 +1159,12 @@
     }
   }
 
-  function onOriginSelectChange() {
-    const sel = document.getElementById('cfgOriginSelect').value;
-    const customInput = document.getElementById('cfgOriginCustom');
-    if (sel === '__custom__') {
-      customInput.classList.remove('hidden');
-      customInput.focus();
-    } else {
-      customInput.classList.add('hidden');
-    }
-  }
-
   async function loadConfig() {
     const resp = await fetch('/api/config');
     const c = await resp.json();
     const origin = (c.site_origin || 'https://www.linovelib.com').replace(/\/+$/, '');
     const sel = document.getElementById('cfgOriginSelect');
-    const customInput = document.getElementById('cfgOriginCustom');
-    if (PRESET_ORIGINS.includes(origin)) {
-      sel.value = origin;
-      customInput.classList.add('hidden');
-      customInput.value = '';
-    } else {
-      sel.value = '__custom__';
-      customInput.classList.remove('hidden');
-      customInput.value = origin;
-    }
+    sel.value = PRESET_ORIGINS.includes(origin) ? origin : 'https://www.linovelib.com';
     const wkOrigin = (c.wenku8_origin || 'https://www.wenku8.net').replace(/\/+$/, '');
     const wkSel = document.getElementById('cfgWenku8OriginSelect');
     wkSel.value = wkOrigin === 'https://www.wenku8.com' ? 'https://www.wenku8.com' : 'https://www.wenku8.net';
@@ -1203,11 +1181,7 @@
   }
 
   async function saveConfig() {
-    const sel = document.getElementById('cfgOriginSelect').value;
-    const originVal = sel === '__custom__'
-      ? document.getElementById('cfgOriginCustom').value.trim()
-      : sel;
-    if (!originVal) return alert('请输入有效的哔哩轻小说域名');
+    const originVal = document.getElementById('cfgOriginSelect').value;
     const wkOriginVal = document.getElementById('cfgWenku8OriginSelect').value;
     const body = {
       site_origin: originVal,
