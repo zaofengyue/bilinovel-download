@@ -432,14 +432,27 @@ class BrowserSession:
             same_site = c.get("sameSite")
             if same_site in ("Strict", "Lax", "None"):
                 item["sameSite"] = same_site
+                if same_site == "None":
+                    item["secure"] = True
             exp = c.get("expires")
             if isinstance(exp, (int, float)) and exp > 0:
                 item["expires"] = float(exp)
             sanitized.append(item)
         if not sanitized:
             return 0
-        await self._context.add_cookies(sanitized)
-        return len(sanitized)
+        try:
+            await self._context.add_cookies(sanitized)
+            return len(sanitized)
+        except Exception:
+            # Fallback: inject cookies individually so one invalid entry never blocks the rest
+            added = 0
+            for item in sanitized:
+                try:
+                    await self._context.add_cookies([item])
+                    added += 1
+                except Exception:
+                    continue
+            return added
 
     async def fetch_binary_via_browser(self, url: str, referer_origin: str | None = None) -> bytes:
         """Fallback: fetch an image binary via Playwright's APIRequestContext (shares browser cookies, bypasses CORS)."""

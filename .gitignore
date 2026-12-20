@@ -21,6 +21,8 @@ dist/
 /covers/
 /config.json
 /bookshelf.json
+/wenku8_cookies.json
+*cookies*.json
 /app.log
 bili-config.db
 

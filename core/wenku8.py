@@ -5,10 +5,11 @@ import html as html_lib
 import json
 import random
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -54,11 +55,44 @@ LOGIN_MARKERS = (
 )
 
 
-def save_wenku8_cookies(cookies: list[dict], user_agent: str = "", path: Path | None = None) -> None:
+_AUTH_COOKIE_KEYWORDS = ("jieqiuserinfo", "jieqi", "auth", "user")
+
+
+def has_auth_cookie(cookies: list[dict]) -> bool:
+    for c in cookies:
+        name = str(c.get("name") or "").lower()
+        val = str(c.get("value") or "")
+        if val and any(k in name for k in _AUTH_COOKIE_KEYWORDS):
+            return True
+    return False
+
+
+def save_wenku8_cookies(
+    cookies: list[dict],
+    user_agent: str = "",
+    path: Path | None = None,
+    preserve_existing_auth: bool = False,
+) -> None:
     target = path or WENKU8_COOKIES_PATH
+    old_cookies, old_ua = load_wenku8_cookies(target)
+    merged_ua = (user_agent or "").strip() or old_ua
+
+    if preserve_existing_auth and old_cookies and has_auth_cookie(old_cookies) and not has_auth_cookie(cookies):
+        # Do not wipe previously saved authenticated cookies with an unauthenticated login-page snapshot
+        merged_cookies = list(old_cookies)
+    else:
+        by_key: dict[tuple[str, str, str], dict] = {}
+        for c in old_cookies:
+            k = (str(c.get("domain") or "").lower(), str(c.get("name") or ""), str(c.get("path") or "/"))
+            by_key[k] = c
+        for c in cookies:
+            k = (str(c.get("domain") or "").lower(), str(c.get("name") or ""), str(c.get("path") or "/"))
+            by_key[k] = c
+        merged_cookies = list(by_key.values())
+
     payload = {
-        "user_agent": user_agent or "",
-        "cookies": cookies,
+        "user_agent": merged_ua,
+        "cookies": merged_cookies,
     }
     atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2))
 
@@ -76,14 +110,32 @@ def load_wenku8_cookies(path: Path | None = None) -> tuple[list[dict], str]:
     return [], ""
 
 
-def format_cookies_header(cookies: list[dict]) -> str:
-    pairs: list[str] = []
+def format_cookies_header(cookies: list[dict], target_url: str = "") -> str:
+    now = time.time()
+    target_host = (urlparse(target_url).hostname or "").lower() if target_url else ""
+    selected: dict[str, tuple[int, str]] = {}
     for c in cookies:
-        name = c.get("name")
+        name = str(c.get("name") or "").strip()
         value = c.get("value")
-        if name and value is not None:
-            pairs.append(f"{name}={value}")
-    return "; ".join(pairs)
+        if not name or value is None:
+            continue
+        exp = c.get("expires")
+        if isinstance(exp, (int, float)) and 0 < exp <= now:
+            continue
+        dom = str(c.get("domain") or "").strip().lower()
+        dom_clean = dom.lstrip(".")
+        specificity = 0
+        if target_host and dom_clean:
+            if target_host == dom_clean:
+                specificity = len(dom_clean) + 100
+            elif target_host.endswith("." + dom_clean):
+                specificity = len(dom_clean)
+            else:
+                continue
+        prev = selected.get(name)
+        if prev is None or specificity >= prev[0]:
+            selected[name] = (specificity, str(value))
+    return "; ".join(f"{name}={val}" for name, (_, val) in selected.items())
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -457,6 +509,7 @@ class Wenku8Scraper:
         login_url = f"{self.origin}/login.php"
         self._browser_started = True
         await self.browser.start(force_visible=True, allow_full_resources=True)
+        await self._ensure_browser_cookies_injected()
         assert self.browser._page_pool is not None
         page = await self.browser._page_pool.get()
         try:
@@ -476,13 +529,13 @@ class Wenku8Scraper:
             )
         return self._http_client
 
-    async def persist_cookies_from_browser(self) -> int:
-        """Persist current Wenku8 cookies (including session cookies) to disk so closing the browser never drops login."""
+    async def persist_cookies_from_browser(self, preserve_existing_auth: bool = True) -> int:
+        """Persist current Wenku8 cookies (including session cookies) safely without wiping saved auth or UA."""
         cookies, ua = await self.browser.export_domain_cookies("wenku8")
         if not cookies:
             return 0
-        save_wenku8_cookies(cookies, ua)
-        return len(cookies)
+        save_wenku8_cookies(cookies, ua, preserve_existing_auth=preserve_existing_auth)
+        return len(cookies) if has_auth_cookie(cookies) else 0
 
     async def _ensure_browser_cookies_injected(self) -> None:
         if self._cookies_injected:
@@ -507,7 +560,7 @@ class Wenku8Scraper:
                 "Accept-Language": "zh-CN,zh;q=0.9",
             }
             if saved_cookies:
-                c_str = format_cookies_header(saved_cookies)
+                c_str = format_cookies_header(saved_cookies, target_url=url)
                 if c_str:
                     headers["Cookie"] = c_str
             if self._browser_started:

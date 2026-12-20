@@ -317,7 +317,10 @@
     <div class="card">
       <div class="row" style="justify-content: space-between;">
         <strong id="progText">空闲</strong>
-        <span id="progCount" class="subtitle"></span>
+        <div class="row" style="gap: 10px;">
+          <span id="progCount" class="subtitle"></span>
+          <button class="secondary" type="button" onclick="clearLogs()" style="padding: 4px 10px; font-size: 12.5px;">清空日志</button>
+        </div>
       </div>
       <div class="progress-bar-wrap"><div id="progBar" class="progress-bar"></div></div>
       <div id="logBox" class="log-box"></div>
@@ -627,6 +630,13 @@
 
   async function cancelTask() {
     await fetch('/api/tasks/cancel', { method: 'POST' });
+  }
+
+  async function clearLogs() {
+    await fetch('/api/tasks/logs/clear', { method: 'POST' });
+    lastLogsSig = '';
+    const logBox = document.getElementById('logBox');
+    if (logBox) logBox.innerHTML = '';
   }
 
   async function resumeHuman() {

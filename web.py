@@ -633,10 +633,10 @@ class TaskManager:
                     if scraper.browser._context is not None:
                         while scraper.browser._context.pages:
                             try:
-                                cnt = await scraper.persist_cookies_from_browser()
-                                if cnt > 0 and not saved_once:
+                                auth_cnt = await scraper.persist_cookies_from_browser(preserve_existing_auth=True)
+                                if auth_cnt > 0 and not saved_once:
                                     saved_once = True
-                                    self.add_log("info", f"[文库] 已自动同步登录 Cookie ({cnt} 项) 至本地持久化文件")
+                                    self.add_log("info", f"[文库] 已自动同步登录态 Cookie ({auth_cnt} 项) 至本地文件")
                             except Exception:
                                 pass
                             await asyncio.sleep(1.0)
@@ -644,7 +644,7 @@ class TaskManager:
                     pass
                 finally:
                     try:
-                        await scraper.persist_cookies_from_browser()
+                        await scraper.persist_cookies_from_browser(preserve_existing_auth=True)
                     except Exception:
                         pass
                     try:
@@ -810,6 +810,12 @@ async def api_resume() -> dict[str, Any]:
 @app.post("/api/tasks/cancel")
 async def api_cancel() -> dict[str, Any]:
     return {"ok": manager.cancel()}
+
+
+@app.post("/api/tasks/logs/clear")
+async def api_clear_logs() -> dict[str, Any]:
+    manager.logs.clear()
+    return {"ok": True}
 
 
 @app.post("/api/open-download-dir")
