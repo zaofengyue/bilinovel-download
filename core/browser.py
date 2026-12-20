@@ -163,20 +163,31 @@ class BrowserSession:
         if self._on_log:
             self._on_log(level, msg)
 
-    async def start(self) -> None:
+    async def start(
+        self,
+        force_visible: bool = False,
+        allow_full_resources: bool = False,
+    ) -> None:
         if self._context is not None:
+            if allow_full_resources:
+                self._allow_full_resources = True
             return
         async with self._start_lock:
             if self._context is not None:
+                if allow_full_resources:
+                    self._allow_full_resources = True
                 return
             from playwright.async_api import async_playwright
 
             self.config.ensure_dirs()
             self._pw = await async_playwright().start()
+            if allow_full_resources:
+                self._allow_full_resources = True
 
+            effective_headless = False if force_visible else self.config.headless
             launch_kwargs = {
                 "user_data_dir": self.config.user_data_dir,
-                "headless": self.config.headless,
+                "headless": effective_headless,
                 "viewport": {"width": 1280, "height": 860},
                 "args": ["--disable-blink-features=AutomationControlled"],
             }
@@ -229,7 +240,7 @@ class BrowserSession:
 
             self._log(
                 "info",
-                f"浏览器会话已启动 (channel={channel or 'chromium'}, headless={self.config.headless}, tabs={tab_count})",
+                f"浏览器会话已启动 (channel={channel or 'chromium'}, headless={effective_headless}, tabs={tab_count})",
             )
 
     async def close(self) -> None:

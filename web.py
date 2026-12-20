@@ -72,7 +72,12 @@ class TaskManager:
         self._catalog_cache: dict[tuple[str, str, str], tuple[float, Any]] = {}
         self._catalog_cache_ttl: float = 300.0  # 5 minutes
         self._scraper_lock = asyncio.Lock()
+        self._login_browser_active: bool = False
         self._notify_cb = None
+
+    def _ensure_login_browser_closed(self) -> None:
+        if self._login_browser_active:
+            raise HTTPException(status_code=409, detail="文库登录浏览器窗口尚未关闭，请先完成登录并关闭该窗口")
 
     def _origin_for_source(self, source: str) -> str:
         return self.config.normalized_wenku8_origin() if normalize_source(source) == SOURCE_WENKU8 else self.config.normalized_origin()
@@ -210,6 +215,7 @@ class TaskManager:
     async def query_catalog(self, book_id: str, source: str = SOURCE_LINOVELIB) -> dict[str, Any]:
         if self.running:
             raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再查询目录")
+        self._ensure_login_browser_closed()
         norm_source = normalize_source(source)
         book_key = make_book_key(norm_source, book_id)
         actual_source, raw_id = split_book_key(book_key)
@@ -279,6 +285,11 @@ class TaskManager:
             if self.cancel_event.is_set():
                 raise HTTPException(status_code=409, detail="正在取消当前任务，请稍候 1 秒后再试")
             existing_vols: set[tuple[str, int]] = set()
+        else:
+            self._ensure_login_browser_closed()
+            existing_vols = None
+
+        if existing_vols is not None:
             if self.current_job:
                 for v in parse_volume_spec(self.current_job["volumes"]):
                     existing_vols.add((self.current_job["book_id"], v))
@@ -297,6 +308,8 @@ class TaskManager:
                 filtered_job = {
                     "id": job["id"],
                     "book_id": b_id,
+                    "raw_book_id": job["raw_book_id"],
+                    "source": job["source"],
                     "volumes": ",".join(str(v) for v in new_vols),
                 }
                 self.pending_queue.append(filtered_job)
@@ -531,6 +544,7 @@ class TaskManager:
 
         if self.running:
             raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再操作书架")
+        self._ensure_login_browser_closed()
         async with self._scraper_lock:
             scraper = self._make_scraper(actual_source, with_progress=False)
             try:
@@ -554,16 +568,21 @@ class TaskManager:
             finally:
                 await scraper.close()
 
-    async def check_bookshelf_updates(self) -> dict[str, Any]:
+    async def check_bookshelf_updates(self, source: str | None = None) -> dict[str, Any]:
         if self.running:
             raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再检查更新")
+        self._ensure_login_browser_closed()
         books = self.bookshelf.list_books()
+        target_source = normalize_source(source) if source else None
+        if target_source:
+            books = [b for b in books if b.get("source", SOURCE_LINOVELIB) == target_source]
         if not books:
             return {"checked": 0, "total_new_volumes": 0, "books": []}
         async with self._scraper_lock:
             # Group by source so only one browser session ever holds browser_profile at a time
             checked = 0
-            for src in (SOURCE_LINOVELIB, SOURCE_WENKU8):
+            sources_to_check = (target_source,) if target_source else (SOURCE_LINOVELIB, SOURCE_WENKU8)
+            for src in sources_to_check:
                 src_books = [b for b in books if b.get("source", SOURCE_LINOVELIB) == src]
                 if not src_books:
                     continue
@@ -589,17 +608,25 @@ class TaskManager:
                 finally:
                     await scraper.close()
         updated = self.bookshelf.list_books()
+        if target_source:
+            updated = [b for b in updated if b.get("source", SOURCE_LINOVELIB) == target_source]
         total_new = sum(int(x["new_count"]) for x in updated)
         return {"checked": checked, "total_new_volumes": total_new, "books": updated}
 
     async def open_wenku8_login(self) -> dict[str, Any]:
         if self.running:
             raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再打开登录窗口")
+        self._ensure_login_browser_closed()
         async with self._scraper_lock:
             scraper = Wenku8Scraper(self.config, self.store, on_log=self.add_log)
-            await scraper.open_login_page()
-            # Keep the visible browser open briefly? Actually wait until user clicks OK in UI or browser closes
-            # Run a background watcher that releases the browser only after the user closes the login window.
+            self._login_browser_active = True
+            try:
+                await scraper.open_login_page()
+            except Exception:
+                self._login_browser_active = False
+                await scraper.close()
+                raise
+
             async def _wait_closed() -> None:
                 try:
                     if scraper.browser._context is not None:
@@ -608,7 +635,10 @@ class TaskManager:
                 except Exception:
                     pass
                 finally:
-                    await scraper.close()
+                    try:
+                        await scraper.close()
+                    finally:
+                        self._login_browser_active = False
 
             asyncio.create_task(_wait_closed())
             return {"ok": True, "url": f"{self.config.normalized_wenku8_origin()}/login.php"}
@@ -690,6 +720,7 @@ class BookshelfAddRequest(BaseModel):
 
 class BookshelfDownloadNewRequest(BaseModel):
     book_id: str | None = None
+    source: str | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -807,6 +838,8 @@ async def api_export_txt(req: ExportTxtRequest) -> dict[str, Any]:
     b_id = req.book_id.strip()
     if not is_valid_book_key(b_id):
         raise HTTPException(status_code=400, detail="无效的书号")
+    if manager.is_volume_downloading(b_id, req.volume_index):
+        raise HTTPException(status_code=409, detail="该卷正在下载中，请等待本卷完成后再导出 TXT")
     try:
         res = await asyncio.to_thread(
             build_volume_txt,
@@ -828,10 +861,11 @@ async def api_export_txt(req: ExportTxtRequest) -> dict[str, Any]:
 
 
 @app.delete("/api/cache")
-async def api_clear_all_cache(only_done: bool = False) -> dict[str, Any]:
-    if not only_done and not manager.running:
+async def api_clear_all_cache(only_done: bool = False, source: str | None = None) -> dict[str, Any]:
+    target_source = normalize_source(source) if source else None
+    if not only_done and not target_source and not manager.running:
         deleted = await asyncio.to_thread(manager.store.clear_all_cache)
-        return {"ok": True, "deleted": deleted, "skipped": 0, "only_done": False}
+        return {"ok": True, "deleted": deleted, "skipped": 0, "only_done": False, "source": None}
 
     protected = manager.get_protected_volumes()
     rows = manager.store.list_cached_volumes()
@@ -843,6 +877,10 @@ async def api_clear_all_cache(only_done: bool = False) -> dict[str, Any]:
             if only_done and r.get("status") != "done":
                 continue
             b_id = str(r["book_id"]).strip()
+            if target_source:
+                row_src = split_book_key(b_id)[0] if is_valid_book_key(b_id) else SOURCE_LINOVELIB
+                if row_src != target_source:
+                    continue
             v_idx = int(r["volume_index"])
             if (b_id, v_idx) in protected:
                 skipped_cnt += 1
@@ -852,20 +890,25 @@ async def api_clear_all_cache(only_done: bool = False) -> dict[str, Any]:
         return deleted_cnt, skipped_cnt
 
     deleted, skipped = await asyncio.to_thread(_delete_filtered)
-    return {"ok": True, "deleted": deleted, "skipped": skipped, "only_done": only_done}
+    return {"ok": True, "deleted": deleted, "skipped": skipped, "only_done": only_done, "source": target_source}
 
 
 @app.post("/api/cache/retry-incomplete")
-async def api_retry_all_incomplete() -> dict[str, Any]:
+async def api_retry_all_incomplete(source: str | None = None) -> dict[str, Any]:
+    target_source = normalize_source(source) if source else None
     rows = manager.store.list_cached_volumes()
     by_book: dict[str, list[int]] = {}
     for r in rows:
         if r.get("status") != "done":
             b_id = str(r["book_id"])
+            if target_source:
+                row_src = split_book_key(b_id)[0] if is_valid_book_key(b_id) else SOURCE_LINOVELIB
+                if row_src != target_source:
+                    continue
             by_book.setdefault(b_id, []).append(int(r["volume_index"]))
     queue = [(b_id, ",".join(str(v) for v in sorted(set(vols)))) for b_id, vols in by_book.items()]
     if not queue:
-        raise HTTPException(status_code=400, detail="当前没有未完成的缓存卷")
+        raise HTTPException(status_code=400, detail="当前站点没有未完成的缓存卷")
     res = manager.start_download_queue(queue)
     return {**res, "books": len(queue)}
 
@@ -923,6 +966,8 @@ async def api_browse_dir() -> dict[str, Any]:
 @app.post("/api/repack")
 async def api_repack(req: RepackRequest) -> dict[str, Any]:
     b_id = req.book_id.strip()
+    if not is_valid_book_key(b_id):
+        raise HTTPException(status_code=400, detail="无效的书号")
     if manager.is_volume_downloading(b_id, req.volume_index):
         raise HTTPException(status_code=409, detail="该卷正在下载中，请等待本卷下载完成后再重打包")
     try:
@@ -980,21 +1025,27 @@ async def api_bookshelf_add(req: BookshelfAddRequest) -> dict[str, Any]:
 
 @app.delete("/api/bookshelf/{book_id}")
 async def api_bookshelf_remove(book_id: str) -> dict[str, Any]:
-    return {"ok": manager.bookshelf.remove_book(book_id.strip())}
+    try:
+        return {"ok": manager.bookshelf.remove_book(book_id.strip())}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/api/bookshelf/cover/{book_id}")
 async def api_bookshelf_cover(book_id: str):
-    cp = manager.bookshelf.cover_path(book_id.strip())
+    try:
+        cp = manager.bookshelf.cover_path(book_id.strip())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not cp.exists():
         raise HTTPException(status_code=404, detail="No cover cached")
     return FileResponse(cp, media_type="image/jpeg")
 
 
 @app.post("/api/bookshelf/check-updates")
-async def api_bookshelf_check_updates() -> dict[str, Any]:
+async def api_bookshelf_check_updates(source: str | None = None) -> dict[str, Any]:
     try:
-        return await manager.check_bookshelf_updates()
+        return await manager.check_bookshelf_updates(source=source)
     except HTTPException:
         raise
     except Exception as e:
@@ -1050,12 +1101,15 @@ async def api_bookshelf_download_new(req: BookshelfDownloadNewRequest) -> dict[s
     books = manager.bookshelf.list_books()
     if req.book_id:
         books = [b for b in books if str(b["book_id"]) == req.book_id.strip()]
+    elif req.source:
+        target_source = normalize_source(req.source)
+        books = [b for b in books if b.get("source", SOURCE_LINOVELIB) == target_source]
     queue: list[tuple[str, str]] = []
     for b in books:
         missing = b.get("missing_volumes") or []
         if missing:
             queue.append((str(b["book_id"]), ",".join(str(v) for v in missing)))
     if not queue:
-        raise HTTPException(status_code=400, detail="当前没有需要下载的新卷")
+        raise HTTPException(status_code=400, detail="当前站点没有需要下载的新卷")
     res = manager.start_download_queue(queue)
     return {**res, "books": len(queue)}

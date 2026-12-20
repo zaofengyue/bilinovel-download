@@ -350,6 +350,12 @@ def build_volume_epub(
     if not book or not vol:
         raise ValueError(f"未在缓存中找到书籍 {book_id} 第 {volume_index} 卷的元数据")
 
+    if store.is_volume_txt_only(book_id, volume_index):
+        raise ValueError(
+            "本卷是以「仅 TXT 模式」缓存的，未抓取插图与封面，拒绝打包空壳 EPUB；"
+            "请先在设置中将默认导出格式切回 EPUB（或 EPUB + TXT），再点击「续传/重试」补抓插图。"
+        )
+
     converter = _get_converter(text_convert)
 
     chapters: list[ChapterRecord] = store.get_chapters(book_id, volume_index)

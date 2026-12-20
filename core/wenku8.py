@@ -28,11 +28,12 @@ VERIFICATION_MARKERS = (
 )
 
 COPYRIGHT_MARKERS = (
-    "因版权问题",
-    "版权问题，文库不再提供",
+    "因版权问题，文库不再提供该小说的阅读",
+    "因版权问题，文库不再提供",
     "不再提供该小说的阅读",
     "该小说已下架",
-    "應版權問題",
+    "因版權問題，文庫不再提供該小說的閱讀",
+    "因版權問題，文庫不再提供",
     "不再提供該小說的閱讀",
 )
 
@@ -76,14 +77,22 @@ def decode_wenku8_bytes(raw: bytes, content_type: str | None = None) -> str:
         return raw.decode("gb18030", errors="replace")
 
     try:
-        return raw.decode("gb18030")
+        return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace")
+        return raw.decode("gb18030", errors="replace")
 
 
-def is_copyright_removed(html: str) -> bool:
+def is_copyright_removed(html: str, require_short: bool = False) -> bool:
     if not html:
         return False
+    if require_short:
+        # On chapter pages, avoid false positives if translator notes or novel body mention copyright phrases
+        soup = BeautifulSoup(html, HTML_PARSER)
+        content = soup.find("div", id="content")
+        target = content.get_text(" ", strip=True) if content is not None else soup.get_text(" ", strip=True)
+        if len(target) > 600:
+            return False
+        return any(m in target for m in COPYRIGHT_MARKERS)
     return any(m in html for m in COPYRIGHT_MARKERS)
 
 
@@ -235,7 +244,7 @@ def clean_wenku8_chapter_html(
     Extract and clean Wenku8 chapter `#content` into XHTML-safe paragraph & illustration HTML.
     When `register_image` is None (e.g. TXT-only mode), images are cleanly dropped without registration.
     """
-    if is_copyright_removed(page_html):
+    if is_copyright_removed(page_html, require_short=True):
         raise CopyrightRemovedError("该章节在轻小说文库因版权问题已下架")
     if is_login_required(page_html, page_url):
         raise LoginRequiredError("轻小说文库提示需要登录，请先在「设置 → 文库账号登录」中完成登录")
@@ -354,6 +363,7 @@ class Wenku8Scraper:
             on_log=on_log,
         )
         self._browser_started = False
+        self._http_client = None
 
     def _log(self, level: str, msg: str) -> None:
         if self._on_log:
@@ -364,15 +374,21 @@ class Wenku8Scraper:
             self._on_progress(payload)
 
     async def close(self) -> None:
-        if self._browser_started:
-            await self.browser.close()
-            self._browser_started = False
+        if self._http_client is not None:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                pass
+            self._http_client = None
+        # Always close BrowserSession cleanly even if it was lazily started by ImageDownloader
+        await self.browser.close()
+        self._browser_started = False
 
     async def open_login_page(self) -> None:
-        """Launch visible browser directly to Wenku8 login page so user can sign in once."""
+        """Launch visible browser with full resources directly to Wenku8 login page."""
         login_url = f"{self.origin}/login.php"
         self._browser_started = True
-        await self.browser.start()
+        await self.browser.start(force_visible=True, allow_full_resources=True)
         assert self.browser._page_pool is not None
         page = await self.browser._page_pool.get()
         try:
@@ -380,10 +396,20 @@ class Wenku8Scraper:
         finally:
             self.browser._page_pool.put_nowait(page)
 
-    async def _fetch_html(self, url: str) -> str:
-        """Try lightweight httpx first; fall back to BrowserSession on CF/403/network failures."""
+    async def _get_http_client(self, read_timeout: float):
         import httpx
 
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=12.0, read=read_timeout, write=12.0, pool=12.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+                follow_redirects=True,
+                http2=False,
+            )
+        return self._http_client
+
+    async def _fetch_html(self, url: str) -> str:
+        """Try lightweight httpx first (reusing keep-alive client); fall back to BrowserSession on CF/403/login."""
         headers = {
             "User-Agent": DEFAULT_UA,
             "Referer": self.origin + "/",
@@ -401,22 +427,20 @@ class Wenku8Scraper:
                 pass
 
         last_err: Exception | None = None
+        read_timeout = max(20.0, float(self.config.page_timeout_ms) / 1000.0)
+        client = await self._get_http_client(read_timeout)
         for attempt in range(1, min(3, max(1, self.config.max_retries)) + 1):
             try:
-                async with httpx.AsyncClient(
-                    headers=headers,
-                    timeout=httpx.Timeout(connect=12.0, read=max(20.0, float(self.config.page_timeout_sec if hasattr(self.config, "page_timeout_sec") else 25.0)), write=12.0, pool=12.0),
-                    follow_redirects=True,
-                    http2=False,
-                ) as client:
-                    resp = await client.get(url)
-                    if resp.status_code in (403, 429, 503):
-                        raise RuntimeError(f"HTTP {resp.status_code}")
-                    resp.raise_for_status()
-                    text = decode_wenku8_bytes(resp.content, resp.headers.get("content-type"))
-                    if any(m in text[:4000] for m in VERIFICATION_MARKERS):
-                        raise RuntimeError("遇到 Cloudflare 验证页面")
-                    return text
+                resp = await client.get(url, headers=headers)
+                if resp.status_code in (403, 429, 503):
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+                resp.raise_for_status()
+                text = decode_wenku8_bytes(resp.content, resp.headers.get("content-type"))
+                if any(m in text[:4000] for m in VERIFICATION_MARKERS):
+                    raise RuntimeError("遇到 Cloudflare 验证页面")
+                if not self._browser_started and is_login_required(text, str(resp.url)):
+                    raise RuntimeError("直连命中登录页，尝试读取持久化浏览器 Cookie")
+                return text
             except Exception as e:
                 last_err = e
                 await asyncio.sleep(0.6 * attempt)
@@ -446,18 +470,13 @@ class Wenku8Scraper:
         copyright_removed = bool(meta["copyright_removed"])
         if not copyright_removed:
             self._log("info", f"[文库] 正在获取书籍目录: {cata_url}")
-            try:
-                cata_html = await self._fetch_html(cata_url)
-                if is_login_required(cata_html, cata_url):
-                    raise LoginRequiredError("轻小说文库要求登录才能查看目录")
-                if is_copyright_removed(cata_html):
-                    copyright_removed = True
-                else:
-                    volumes = parse_wenku8_catalog(cata_html, cata_url, meta["title"])
-            except Exception as e:
-                if isinstance(e, LoginRequiredError):
-                    raise
-                self._log("warning", f"[文库] 获取目录失败: {e}")
+            cata_html = await self._fetch_html(cata_url)
+            if is_login_required(cata_html, cata_url):
+                raise LoginRequiredError("轻小说文库要求登录才能查看目录")
+            if is_copyright_removed(cata_html, require_short=True):
+                copyright_removed = True
+            else:
+                volumes = parse_wenku8_catalog(cata_html, cata_url, meta["title"])
         else:
             self._log("warning", f"[文库] 《{meta['title']}》已标记为因版权问题下架")
 
@@ -491,6 +510,38 @@ class Wenku8Scraper:
             source=SOURCE_WENKU8,
             copyright_removed=copyright_removed,
         )
+
+    async def _try_fetch_fallback_cover(self, book_key: str, volume_index: int, cover_url: str) -> None:
+        """Best-effort fetch of catalog.cover_url when Wenku8 cover '000' is missing/404."""
+        try:
+            import httpx
+            from .image_downloader import validate_and_normalize_image
+            from .storage import atomic_write_bytes
+
+            raw: bytes | None = None
+            try:
+                headers = {"User-Agent": DEFAULT_UA, "Referer": self.origin + "/"}
+                async with httpx.AsyncClient(headers=headers, timeout=15.0, follow_redirects=True, http2=False) as client:
+                    resp = await client.get(cover_url)
+                    resp.raise_for_status()
+                    raw = resp.content
+            except Exception:
+                try:
+                    raw = await self.browser.fetch_binary_via_browser(cover_url, referer_origin=self.origin)
+                except Exception:
+                    raw = None
+            if not raw:
+                return
+            final_bytes, ext, mime, w, h = validate_and_normalize_image(raw)
+            actual_key = self.store.register_image(book_key, volume_index, cover_url, preferred_key="cover_fallback")
+            img_dir = self.store.volume_dir(book_key, volume_index) / "images"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            dest = img_dir / f"{actual_key}{ext}"
+            atomic_write_bytes(dest, final_bytes)
+            self.store.mark_image_done(book_key, volume_index, actual_key, str(dest), mime, w, h)
+            self._log("info", f"[文库] 已使用书籍主页封面作为兜底封面 [{actual_key}]: {cover_url}")
+        except Exception:
+            pass
 
     async def download_volume(
         self,
@@ -541,6 +592,13 @@ class Wenku8Scraper:
             color_chapter_title=color_chapter_title,
             status="downloading",
         )
+
+        # If previously downloaded in TXT-only mode, reset chapters when upgrading to EPUB so images are fetched
+        if want_epub and self.store.is_volume_txt_only(book_key, volume_index):
+            self._log("info", "[文库] 检测到本卷上次为仅 TXT 模式（未抓取插图），正在重置章节缓存以补全插图与封面...")
+            self.store.reset_volume_chapters(book_key, volume_index)
+        elif skip_images:
+            self.store.set_volume_txt_only(book_key, volume_index, True)
 
         for idx, (t, u) in enumerate(zip(chap_titles, chap_urls)):
             self.store.ensure_chapter(book_key, volume_index, idx, t, u)
@@ -683,7 +741,27 @@ class Wenku8Scraper:
                 cancel_event=cancel_event,
                 pause_event=pause_event,
                 referer_origin=self.origin,
+                lazy_browser=True,
             )
+
+            # Fallback to book homepage cover if primary cover '000' failed (e.g. 404) or absent
+            if catalog.cover_url and not (cancel_event and cancel_event.is_set()):
+                from .scraper import _is_permanent_image_not_found_error
+
+                cur_imgs = self.store.get_images(book_key, volume_index)
+                has_done_cover = any(
+                    i.image_key in ("000", "cover_fallback")
+                    and i.status == "done"
+                    and i.local_path
+                    and Path(i.local_path).exists()
+                    for i in cur_imgs
+                )
+                already_dead_same_url = any(
+                    i.url == catalog.cover_url and _is_permanent_image_not_found_error(i.error or "")
+                    for i in cur_imgs
+                )
+                if not has_done_cover and not already_dead_same_url:
+                    await self._try_fetch_fallback_cover(book_key, volume_index, catalog.cover_url)
 
         # Build report & outputs
         chapters = self.store.get_chapters(book_key, volume_index)

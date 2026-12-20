@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +8,7 @@ from bs4 import BeautifulSoup
 
 from .config import sanitize_filename
 from .epub_builder import _convert_text, _get_converter
-from .storage import ChapterRecord, StateStore
+from .storage import ChapterRecord, StateStore, atomic_write_text
 from .text_cleaner import HTML_PARSER, strip_illegal_xml_chars
 
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
@@ -107,17 +106,10 @@ def build_volume_txt(
     for ch in chapters:
         if ch.status != "done" or not ch.content_path or not Path(ch.content_path).exists():
             continue
-        if color_title and ch.title == color_title:
-            # Skip pure illustration color pages in text-only export
-            raw_html = Path(ch.content_path).read_text(encoding="utf-8")
-            plain = html_to_plain_text(raw_html)
-            if not plain:
-                continue
-        else:
-            raw_html = Path(ch.content_path).read_text(encoding="utf-8")
-            plain = html_to_plain_text(raw_html)
-            if not plain:
-                continue
+        raw_html = Path(ch.content_path).read_text(encoding="utf-8")
+        plain = html_to_plain_text(raw_html)
+        if not plain:
+            continue
 
         conv_title = _convert_text(ch.title, converter)
         conv_plain = _convert_text(plain, converter)
@@ -133,17 +125,7 @@ def build_volume_txt(
     book_dir.mkdir(parents=True, exist_ok=True)
     out_filename = sanitize_filename(f"{conv_book_title}-{conv_vol_name}") + ".txt"
     final_path = book_dir / out_filename
-    tmp_path = book_dir / f".{out_filename}.tmp.{os.getpid()}"
-
-    try:
-        tmp_path.write_text(full_text, encoding="utf-8")
-        os.replace(tmp_path, final_path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    atomic_write_text(final_path, full_text, encoding="utf-8")
 
     return TxtBuildResult(
         txt_path=final_path,

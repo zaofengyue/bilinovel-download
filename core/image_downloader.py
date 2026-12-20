@@ -97,6 +97,7 @@ class ImageDownloader:
         cancel_event: asyncio.Event | None = None,
         pause_event: asyncio.Event | None = None,
         referer_origin: str | None = None,
+        lazy_browser: bool = False,
     ) -> tuple[int, int]:
         """
         Download and verify all pending/failed images for a volume.
@@ -123,8 +124,15 @@ class ImageDownloader:
         if not todo:
             return done_count, 0
 
-        cookie_str, ua = await self.browser.get_cookies_header()
         ref_base = (referer_origin or self.config.normalized_origin()).rstrip("/")
+        if lazy_browser and self.browser._context is None:
+            cookie_str = ""
+            ua = (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+        else:
+            cookie_str, ua = await self.browser.get_cookies_header()
         headers = {
             "User-Agent": ua,
             "Referer": ref_base + "/",

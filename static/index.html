@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>哔哩轻小说 EPUB 下载器</title>
+  <title>轻小说下载器</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -58,7 +58,17 @@
     header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; }
     h1 { margin: 0; font-size: 22px; }
     .subtitle { color: var(--muted); font-size: 13px; }
-    .tabs { display: flex; gap: 8px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+    .header-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .source-switch {
+      display: inline-flex; background: var(--card); border: 1px solid var(--border);
+      border-radius: 8px; padding: 3px; gap: 2px;
+    }
+    .source-btn {
+      background: transparent; border: none; color: var(--muted);
+      padding: 5px 11px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 500;
+    }
+    .source-btn.active { background: var(--accent); color: #fff; font-weight: 600; }
     .tab-btn {
       background: var(--card); border: 1px solid var(--border); color: var(--text);
       padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 14px;
@@ -243,9 +253,12 @@
 <body>
 <div class="container">
   <header>
-    <div>
-      <h1>哔哩轻小说 EPUB 下载器</h1>
-      <div class="subtitle">Playwright 持久化抓取 · SQLite 断点续传 · 完整校验后再打包</div>
+    <div class="header-left">
+      <h1>轻小说下载器</h1>
+      <div class="source-switch" role="group" aria-label="站点切换">
+        <button class="source-btn active" id="srcBtn-linovelib" onclick="setGlobalSource('linovelib')">哔哩轻小说</button>
+        <button class="source-btn" id="srcBtn-wenku8" onclick="setGlobalSource('wenku8')">轻小说文库</button>
+      </div>
     </div>
     <div class="tabs">
       <button class="tab-btn active" id="tabBtn-download" onclick="switchTab('download')">下载任务</button>
@@ -265,13 +278,9 @@
   <section id="tab-download">
     <div class="card">
       <div class="row">
-        <select id="bookSource" style="width: 132px; height: 40px;">
-          <option value="linovelib">哔哩轻小说</option>
-          <option value="wenku8">轻小说文库</option>
-        </select>
-        <input id="bookId" type="text" placeholder="输入书号，如 2704" style="width: 165px;" />
+        <input id="bookId" type="text" placeholder="输入书号" style="width: 180px;" />
         <button class="secondary" id="btnQuery" onclick="queryCatalog()">查询目录</button>
-        <input id="volSpec" type="text" placeholder="卷号，如 1 或 1-3 或 1,3,5" style="flex: 1; min-width: 160px;" />
+        <input id="volSpec" type="text" placeholder="卷号，如 1 或 1-3 或 1,3,5" style="flex: 1; min-width: 180px;" />
         <button class="primary" id="btnStart" onclick="startDownload()">开始下载</button>
         <button class="secondary" id="btnPause" onclick="togglePause()" disabled>暂停</button>
         <button class="danger" id="btnCancel" onclick="cancelTask()" disabled>取消</button>
@@ -320,7 +329,7 @@
   <section id="tab-cache" class="hidden">
     <div class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
-        <strong>已缓存分卷（支持断点续传 / 仅重试失败项 / 本地免联网重打包）</strong>
+        <strong>已缓存分卷</strong>
         <div class="row">
           <button class="secondary" id="btnRefreshCache" onclick="loadCache(true)">刷新</button>
           <button class="primary" id="btnRetryAllIncomplete" onclick="retryAllIncomplete(this)" disabled>续传全部未完成</button>
@@ -344,19 +353,10 @@
     <div class="card">
       <div class="row" style="justify-content: space-between;">
         <div class="row">
-          <select id="shelfBookSource" style="width: 126px; height: 40px;">
-            <option value="linovelib">哔哩轻小说</option>
-            <option value="wenku8">轻小说文库</option>
-          </select>
-          <input id="shelfBookId" type="text" placeholder="输入书号加入书架" style="width: 165px;" />
+          <input id="shelfBookId" type="text" placeholder="输入书号加入书架" style="width: 220px;" />
           <button class="secondary" id="btnShelfAdd" onclick="addBookToShelf()">+ 加入书架</button>
         </div>
         <div class="row">
-          <select id="shelfFilter" onchange="loadBookshelf()" style="width: 112px; height: 40px;">
-            <option value="all">全部来源</option>
-            <option value="linovelib">仅哔哩</option>
-            <option value="wenku8">仅文库</option>
-          </select>
           <button class="secondary" id="btnShelfCheck" onclick="checkShelfUpdates()">检查全部更新</button>
           <button class="primary" id="btnShelfDlAll" onclick="downloadAllShelfNew()">一键下载全部新卷</button>
         </div>
@@ -370,7 +370,7 @@
     <div class="card">
       <div class="form-grid">
         <div class="field full">
-          <label>EPUB 下载目录（按书名自动建子文件夹）</label>
+          <label>下载目录</label>
           <div class="row" style="flex-wrap: nowrap; gap: 8px;">
             <input id="cfgOutDir" type="text" style="flex: 1; min-width: 0;" />
             <button type="button" class="secondary" id="btnBrowseDir" onclick="browseDir()" style="white-space: nowrap; height: 40px; padding: 0 14px;">浏览...</button>
@@ -390,7 +390,7 @@
         <div class="field">
           <label>小说正文简繁转换</label>
           <select id="cfgTextConvert">
-            <option value="none">保持原文（不转换）</option>
+            <option value="none">保持原文</option>
             <option value="t2s">繁体转简体 (t2s)</option>
             <option value="tw2sp">台湾繁体转大陆简体 (tw2sp)</option>
             <option value="s2t">简体转繁体 (s2t)</option>
@@ -399,16 +399,16 @@
         <div class="field">
           <label>浏览器内核</label>
           <select id="cfgChannel">
-            <option value="msedge">Microsoft Edge（推荐）</option>
+            <option value="msedge">Microsoft Edge</option>
             <option value="chrome">Google Chrome</option>
-            <option value="chromium">Playwright 内置 Chromium</option>
+            <option value="chromium">Playwright Chromium</option>
           </select>
         </div>
         <div class="field">
-          <label>抓取浏览器窗口显示</label>
+          <label>浏览器窗口显示</label>
           <select id="cfgHeadless">
-            <option value="false">显示窗口（推荐，便于验证）</option>
-            <option value="true">后台隐藏窗口（静默抓取）</option>
+            <option value="false">显示窗口</option>
+            <option value="true">后台隐藏</option>
           </select>
         </div>
         <div class="field">
@@ -420,37 +420,35 @@
           <input id="cfgMaxInt" type="number" step="0.5" min="0" />
         </div>
         <div class="field">
-          <label>章节并发标签页数（1~4）</label>
+          <label>章节并发标签页数</label>
           <input id="cfgChapConc" type="number" min="1" max="4" />
         </div>
         <div class="field">
-          <label>插图并发下载数（1~12）</label>
+          <label>插图并发下载数</label>
           <input id="cfgImgConc" type="number" min="1" max="12" />
         </div>
         <div class="field">
-          <label>最大重试次数（1~10）</label>
+          <label>最大重试次数</label>
           <input id="cfgRetries" type="number" min="1" max="10" />
         </div>
         <div class="field">
           <label>默认导出格式</label>
           <select id="cfgExportFormat">
-            <option value="epub">EPUB 电子书（默认，含插图）</option>
-            <option value="txt">纯文本 TXT（跳过插图，更快）</option>
-            <option value="both">同时导出 EPUB + TXT</option>
+            <option value="epub">EPUB 电子书</option>
+            <option value="txt">纯文本 TXT</option>
+            <option value="both">EPUB + TXT</option>
           </select>
         </div>
         <div class="field">
           <label>轻小说文库域名</label>
-          <select id="cfgWenku8OriginSelect" onchange="onWenku8OriginSelectChange()">
-            <option value="https://www.wenku8.net">主站 (www.wenku8.net)</option>
-            <option value="https://www.wenku8.com">备用 (www.wenku8.com)</option>
-            <option value="__custom__">自定义域名...</option>
+          <select id="cfgWenku8OriginSelect">
+            <option value="https://www.wenku8.net">www.wenku8.net</option>
+            <option value="https://www.wenku8.com">www.wenku8.com</option>
           </select>
-          <input id="cfgWenku8OriginCustom" type="text" class="hidden" placeholder="输入完整域名，如 https://www.wenku8.net" style="margin-top: 8px;" />
         </div>
         <div class="field">
-          <label>文库账号登录（Cookie 持久化）</label>
-          <button type="button" class="secondary" id="btnWenku8Login" onclick="openWenku8Login()" style="height: 40px; width: 100%;">打开浏览器登录文库</button>
+          <label>文库账号登录</label>
+          <button type="button" class="secondary" id="btnWenku8Login" onclick="openWenku8Login()" style="height: 40px; width: 100%;">打开浏览器登录</button>
         </div>
       </div>
       <div class="settings-footer">
@@ -464,6 +462,7 @@
 <script>
   let currentVols = [];
   let currentCatalogBookId = '';
+  let globalSource = localStorage.getItem('bilinovel_source') === 'wenku8' ? 'wenku8' : 'linovelib';
   let isPaused = false;
   let isQuerying = false;
   let prevRunning = false;
@@ -476,10 +475,37 @@
     'https://www.bilinovel.net',
     'https://tw.linovelib.com'
   ];
-  const PRESET_WENKU8_ORIGINS = [
-    'https://www.wenku8.net',
-    'https://www.wenku8.com'
-  ];
+
+  function sourceDisplayName(src) {
+    return src === 'wenku8' ? '轻小说文库' : '哔哩轻小说';
+  }
+
+  function applyGlobalSourceUI() {
+    ['linovelib', 'wenku8'].forEach(s => {
+      const btn = document.getElementById('srcBtn-' + s);
+      if (btn) btn.classList.toggle('active', s === globalSource);
+    });
+  }
+
+  function setGlobalSource(src, skipReset) {
+    const next = src === 'wenku8' ? 'wenku8' : 'linovelib';
+    const changed = next !== globalSource;
+    globalSource = next;
+    localStorage.setItem('bilinovel_source', globalSource);
+    applyGlobalSourceUI();
+    if (!skipReset && changed) {
+      // Clear previous site's catalog & input so user never accidentally submits wrong site's book ID
+      currentCatalogBookId = '';
+      currentVols = [];
+      document.getElementById('catalogBox').classList.add('hidden');
+      document.getElementById('catCopyrightWarn').classList.add('hidden');
+      document.getElementById('volGrid').innerHTML = '';
+      document.getElementById('bookId').value = '';
+      document.getElementById('volSpec').value = '';
+    }
+    if (!document.getElementById('tab-cache').classList.contains('hidden')) loadCache(false);
+    if (!document.getElementById('tab-shelf').classList.contains('hidden')) loadBookshelf();
+  }
 
   function formatBookLabel(bookId, source, rawId) {
     const idStr = String(bookId || '');
@@ -500,7 +526,7 @@
 
   async function queryCatalog() {
     const bookId = document.getElementById('bookId').value.trim();
-    const source = document.getElementById('bookSource').value;
+    const source = globalSource;
     if (!bookId) return alert('请先输入书号');
     const btn = document.getElementById('btnQuery');
     isQuerying = true;
@@ -574,7 +600,7 @@
     const volumes = volOverride || document.getElementById('volSpec').value.trim();
     const source = bookIdOverride
       ? (String(bookIdOverride).startsWith('w_') ? 'wenku8' : 'linovelib')
-      : document.getElementById('bookSource').value;
+      : globalSource;
     if (!bookId || !volumes) return alert('请输入书号和卷号');
     const resp = await fetch('/api/tasks/download', {
       method: 'POST',
@@ -704,15 +730,15 @@
 
       // Live browser tab title with progress / status
       if (st.paused_message) {
-        document.title = '[需验证] 哔哩轻小说下载器';
+        document.title = '[需验证] 轻小说下载器';
       } else if (isPaused) {
-        document.title = '[已暂停] 哔哩轻小说下载器';
+        document.title = '[已暂停] 轻小说下载器';
       } else if (st.running && p.total > 0) {
-        document.title = `[${pct}% ${p.current}/${p.total}] 哔哩轻小说下载器`;
+        document.title = `[${pct}% ${p.current}/${p.total}] 轻小说下载器`;
       } else if (st.running) {
-        document.title = '[下载中] 哔哩轻小说下载器';
+        document.title = '[下载中] 轻小说下载器';
       } else {
-        document.title = '哔哩轻小说 EPUB 下载器';
+        document.title = '轻小说下载器';
       }
 
       const logs = st.logs || [];
@@ -803,7 +829,8 @@
     }
     try {
       const resp = await fetch('/api/cache', { cache: 'no-store' });
-      const rows = await resp.json();
+      const allRows = await resp.json();
+      const rows = allRows.filter(r => (r.source || (String(r.book_id).startsWith('w_') ? 'wenku8' : 'linovelib')) === globalSource);
       const incCount = rows.filter(r => r.status !== 'done').length;
       const doneCount = rows.filter(r => r.status === 'done').length;
       const retryAllBtn = document.getElementById('btnRetryAllIncomplete');
@@ -823,13 +850,13 @@
       }
       const tbody = document.getElementById('cacheBody');
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="subtitle">暂无本地缓存记录</td></tr>';
+        tbody.innerHTML = `<tr><td colspan="7" class="subtitle">${sourceDisplayName(globalSource)}暂无本地缓存记录</td></tr>`;
       } else {
         tbody.innerHTML = rows.map(r => {
           const cls = r.status === 'done' ? 'badge-done' : 'badge-inc';
-          const idDisplay = formatBookLabel(r.book_id, r.source, r.raw_book_id);
+          const cleanId = r.raw_book_id || (String(r.book_id).startsWith('w_') ? String(r.book_id).slice(2) : String(r.book_id));
           return `<tr>
-            <td>${escapeHtml(idDisplay)}</td>
+            <td>#${escapeHtml(cleanId)}</td>
             <td>${escapeHtml(r.book_title || '-')}</td>
             <td>[${r.volume_index}] ${escapeHtml(r.volume_name)}</td>
             <td>${r.done_chapters}/${r.total_chapters}</td>
@@ -858,7 +885,7 @@
   }
 
   async function retryAllIncomplete(btnEl) {
-    const resp = await fetch('/api/cache/retry-incomplete', { method: 'POST' });
+    const resp = await fetch(`/api/cache/retry-incomplete?source=${encodeURIComponent(globalSource)}`, { method: 'POST' });
     const data = await resp.json();
     if (!resp.ok) return alert(data.detail || '续传启动失败');
     flashButton(btnEl, data.queued ? '已全部入队 ✓' : '已全部开始 ✓');
@@ -866,8 +893,9 @@
   }
 
   async function clearDoneCache() {
-    if (!confirm('确认删除全部「已完成」的本地缓存吗？\n（仅清理已打包完成的缓存文件，保留未完成缓存以便续传，不会删除 download/ 中的 EPUB 与「我的书架」）')) return;
-    const resp = await fetch('/api/cache?only_done=true', { method: 'DELETE' });
+    const label = sourceDisplayName(globalSource);
+    if (!confirm(`确认删除「${label}」全部已完成的本地缓存吗？\n（保留未完成缓存以便续传，不影响另一个站点及 download/ 中的文件）`)) return;
+    const resp = await fetch(`/api/cache?only_done=true&source=${encodeURIComponent(globalSource)}`, { method: 'DELETE' });
     const data = await resp.json();
     if (!resp.ok) return alert(data.detail || '删除已完成缓存失败');
     if (data.skipped > 0) {
@@ -877,8 +905,9 @@
   }
 
   async function clearAllCache() {
-    if (!confirm('确认删除全部本地缓存吗？\n（下载中会自动跳过正在运行/排队中的卷；不会删除 download/ 中已生成的 EPUB 电子书与「我的书架」追更记录）')) return;
-    const resp = await fetch('/api/cache', { method: 'DELETE' });
+    const label = sourceDisplayName(globalSource);
+    if (!confirm(`确认删除「${label}」全部本地缓存吗？\n（下载中会自动跳过正在运行/排队中的卷，不影响另一个站点及 download/ 中的文件）`)) return;
+    const resp = await fetch(`/api/cache?source=${encodeURIComponent(globalSource)}`, { method: 'DELETE' });
     const data = await resp.json();
     if (!resp.ok) return alert(data.detail || '全部删除失败');
     if (data.skipped > 0) {
@@ -897,20 +926,16 @@
   async function loadBookshelf() {
     const resp = await fetch('/api/bookshelf', { cache: 'no-store' });
     const allBooks = await resp.json();
-    const filterEl = document.getElementById('shelfFilter');
-    const filter = filterEl ? filterEl.value : 'all';
-    const books = filter === 'all'
-      ? allBooks
-      : allBooks.filter(b => (b.source || 'linovelib') === filter);
+    const books = allBooks.filter(b => (b.source || 'linovelib') === globalSource);
     const grid = document.getElementById('shelfGrid');
-    const totalNew = allBooks.reduce((acc, b) => acc + (b.new_count || 0), 0);
+    const totalNew = books.reduce((acc, b) => acc + (b.new_count || 0), 0);
     const dlAllBtn = document.getElementById('btnShelfDlAll');
     if (dlAllBtn) {
       dlAllBtn.textContent = totalNew > 0 ? `一键下载全部新卷 (${totalNew})` : '一键下载全部新卷';
       dlAllBtn.disabled = totalNew === 0;
     }
     if (!books.length) {
-      grid.innerHTML = '<div class="card subtitle" style="grid-column: 1 / -1;">当前筛选下暂无藏书。选择来源并输入书号点击「+ 加入书架」，或在「下载任务」查目录后加入书架。</div>';
+      grid.innerHTML = `<div class="card subtitle" style="grid-column: 1 / -1;">${sourceDisplayName(globalSource)}书架暂无藏书。输入书号点击「+ 加入书架」，或在「下载任务」查目录后加入书架。</div>`;
       return;
     }
     grid.innerHTML = books.map((b, idx) => {
@@ -928,12 +953,11 @@
       const primaryBtn = hasNew
         ? `<button class="primary" onclick="downloadShelfBookNew('${b.book_id}', this)">${done === 0 ? '全部下载' : '下新卷'}</button>`
         : '';
-      const idBadge = formatBookLabel(b.book_id, b.source, b.raw_book_id);
       const srcVal = b.source || (String(b.book_id).startsWith('w_') ? 'wenku8' : 'linovelib');
       const rawVal = b.raw_book_id || (String(b.book_id).startsWith('w_') ? String(b.book_id).slice(2) : String(b.book_id));
       return `<div class="book-card">
         <div class="book-cover-wrap">
-          <span class="book-cover-id">${escapeHtml(idBadge)}</span>
+          <span class="book-cover-id">#${escapeHtml(rawVal)}</span>
           ${badge}
           ${coverEl}
           <div class="book-cover-overlay">
@@ -960,7 +984,7 @@
   async function addBookToShelf(bookIdOverride, sourceOverride) {
     const input = document.getElementById('shelfBookId');
     const bookId = (bookIdOverride || input.value || '').trim();
-    const source = sourceOverride || document.getElementById('shelfBookSource').value;
+    const source = sourceOverride || globalSource;
     if (!bookId) return alert('请先输入书号');
     const btn = bookIdOverride ? document.getElementById('btnAddCurrentShelf') : document.getElementById('btnShelfAdd');
     const origText = btn ? btn.textContent : '';
@@ -988,13 +1012,12 @@
 
   function addCurrentBookToShelf() {
     const bookId = document.getElementById('bookId').value.trim();
-    const source = document.getElementById('bookSource').value;
     if (!bookId) return alert('请先输入书号');
-    addBookToShelf(bookId, source);
+    addBookToShelf(bookId, globalSource);
   }
 
   async function removeFromShelf(bookId, title) {
-    if (!confirm(`确认将《${title}》从书架移除吗？（不会删除已下载的 EPUB 电子书）`)) return;
+    if (!confirm(`确认将《${title}》从书架移除吗？（不会删除已下载的 EPUB / TXT 文件）`)) return;
     const resp = await fetch(`/api/bookshelf/${encodeURIComponent(bookId)}`, { method: 'DELETE' });
     if (resp.ok) loadBookshelf();
   }
@@ -1004,7 +1027,7 @@
     btn.disabled = true;
     btn.textContent = '检查中...';
     try {
-      const resp = await fetch('/api/bookshelf/check-updates', { method: 'POST' });
+      const resp = await fetch(`/api/bookshelf/check-updates?source=${encodeURIComponent(globalSource)}`, { method: 'POST' });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || '检查更新失败');
       await loadBookshelf();
@@ -1035,7 +1058,7 @@
     const resp = await fetch('/api/bookshelf/download-new', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ book_id: null })
+      body: JSON.stringify({ book_id: null, source: globalSource })
     });
     const data = await resp.json();
     if (!resp.ok) return alert(data.detail || '启动失败');
@@ -1045,7 +1068,7 @@
 
   function openBookInDownload(bookId, source, rawId) {
     const isWk = source === 'wenku8' || String(bookId).startsWith('w_');
-    document.getElementById('bookSource').value = isWk ? 'wenku8' : 'linovelib';
+    setGlobalSource(isWk ? 'wenku8' : 'linovelib', true);
     document.getElementById('bookId').value = rawId || (String(bookId).startsWith('w_') ? String(bookId).slice(2) : String(bookId));
     switchTab('download');
     queryCatalog();
@@ -1071,10 +1094,10 @@
       const resp = await fetch('/api/wenku8/open-login', { method: 'POST' });
       const data = await resp.json();
       if (!resp.ok) return alert(data.detail || '打开登录窗口失败');
-      alert('已打开轻小说文库登录页面，请在弹出窗口完成登录后直接关闭该浏览器窗口即可（登录态会自动保存）。');
+      alert('已打开轻小说文库登录页面，请在弹出窗口完成登录后直接关闭该浏览器窗口即可。');
     } finally {
       btn.disabled = false;
-      btn.textContent = '打开浏览器登录文库';
+      btn.textContent = '打开浏览器登录';
     }
   }
 
@@ -1114,7 +1137,7 @@
   }
 
   async function deleteCache(bookId, volumeIndex, label) {
-    if (!confirm(`确认删除《${label}》的本地缓存吗？\n（仅清理缓存，不会删除已生成的 EPUB 电子书）`)) return;
+    if (!confirm(`确认删除《${label}》的本地缓存吗？\n（仅清理缓存，不会删除已生成的 EPUB / TXT 文件）`)) return;
     const resp = await fetch(`/api/cache/${encodeURIComponent(bookId)}/${volumeIndex}`, { method: 'DELETE' });
     const data = await resp.json();
     if (!resp.ok) return alert(data.detail || '删除失败');
@@ -1149,17 +1172,6 @@
     }
   }
 
-  function onWenku8OriginSelectChange() {
-    const sel = document.getElementById('cfgWenku8OriginSelect').value;
-    const customInput = document.getElementById('cfgWenku8OriginCustom');
-    if (sel === '__custom__') {
-      customInput.classList.remove('hidden');
-      customInput.focus();
-    } else {
-      customInput.classList.add('hidden');
-    }
-  }
-
   async function loadConfig() {
     const resp = await fetch('/api/config');
     const c = await resp.json();
@@ -1177,16 +1189,7 @@
     }
     const wkOrigin = (c.wenku8_origin || 'https://www.wenku8.net').replace(/\/+$/, '');
     const wkSel = document.getElementById('cfgWenku8OriginSelect');
-    const wkCustom = document.getElementById('cfgWenku8OriginCustom');
-    if (PRESET_WENKU8_ORIGINS.includes(wkOrigin)) {
-      wkSel.value = wkOrigin;
-      wkCustom.classList.add('hidden');
-      wkCustom.value = '';
-    } else {
-      wkSel.value = '__custom__';
-      wkCustom.classList.remove('hidden');
-      wkCustom.value = wkOrigin;
-    }
+    wkSel.value = wkOrigin === 'https://www.wenku8.com' ? 'https://www.wenku8.com' : 'https://www.wenku8.net';
     document.getElementById('cfgOutDir').value = c.out_dir;
     document.getElementById('cfgTextConvert').value = c.text_convert || 'none';
     document.getElementById('cfgExportFormat').value = c.export_format || 'epub';
@@ -1205,11 +1208,7 @@
       ? document.getElementById('cfgOriginCustom').value.trim()
       : sel;
     if (!originVal) return alert('请输入有效的哔哩轻小说域名');
-    const wkSel = document.getElementById('cfgWenku8OriginSelect').value;
-    const wkOriginVal = wkSel === '__custom__'
-      ? document.getElementById('cfgWenku8OriginCustom').value.trim()
-      : wkSel;
-    if (!wkOriginVal) return alert('请输入有效的轻小说文库域名');
+    const wkOriginVal = document.getElementById('cfgWenku8OriginSelect').value;
     const body = {
       site_origin: originVal,
       wenku8_origin: wkOriginVal,
@@ -1255,6 +1254,7 @@
   }
 
   applyTheme(localStorage.getItem('bilinovel_theme') || 'dark');
+  applyGlobalSourceUI();
 
   // Enter-key shortcuts
   document.getElementById('bookId').addEventListener('keydown', e => {

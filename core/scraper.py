@@ -292,6 +292,19 @@ class BiliNovelScraper:
             status="downloading",
         )
 
+        export_fmt = self.config.normalized_export_format()
+        want_epub = export_fmt in ("epub", "both")
+        want_txt = export_fmt in ("txt", "both")
+        skip_images = not want_epub
+
+        # If this volume was previously downloaded in TXT-only mode (skipped images),
+        # reset chapter cache when upgrading to EPUB so illustrations & cover are fetched cleanly.
+        if want_epub and self.store.is_volume_txt_only(book_id, volume_index):
+            self._log("info", "检测到本卷上次为仅 TXT 模式（未抓取插图），正在重置章节缓存以补全插图与封面...")
+            self.store.reset_volume_chapters(book_id, volume_index)
+        elif skip_images:
+            self.store.set_volume_txt_only(book_id, volume_index, True)
+
         # Reuse any previously repaired valid URLs from SQLite BEFORE ensure_chapter overwrites non-done rows
         existing_records = self.store.get_chapters(book_id, volume_index)
         for idx, rec in enumerate(existing_records):
@@ -304,11 +317,6 @@ class BiliNovelScraper:
 
         # Repair broken chapter URLs before scraping
         forward_repair_indices = await self._repair_chapter_urls(book_id, volume_index, chap_titles, chap_urls)
-
-        export_fmt = self.config.normalized_export_format()
-        want_epub = export_fmt in ("epub", "both")
-        want_txt = export_fmt in ("txt", "both")
-        skip_images = not want_epub
 
         # If there is no color chapter, fall back to book's main page cover as image 000 (skipped in TXT-only mode)
         if not skip_images and not color_chapter_title and catalog.cover_url:

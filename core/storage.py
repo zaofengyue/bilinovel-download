@@ -155,6 +155,29 @@ class StateStore:
         p.mkdir(parents=True, exist_ok=True)
         return p
 
+    def set_volume_txt_only(self, book_id: str, volume_index: int, is_txt_only: bool) -> None:
+        marker = self.volume_dir(book_id, volume_index) / ".txt_only"
+        if is_txt_only:
+            marker.write_text("1", encoding="utf-8")
+        elif marker.exists():
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+
+    def is_volume_txt_only(self, book_id: str, volume_index: int) -> bool:
+        marker = self.cache_dir / f"book_{book_id}" / f"vol_{volume_index:03d}" / ".txt_only"
+        return marker.exists()
+
+    def reset_volume_chapters(self, book_id: str, volume_index: int) -> None:
+        """Clear cached chapter HTMLs & DB rows (e.g. upgrading a TXT-only cache to EPUB with images)."""
+        cdir = self.cache_dir / f"book_{book_id}" / f"vol_{volume_index:03d}" / "chapters"
+        if cdir.exists():
+            shutil.rmtree(cdir, ignore_errors=True)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chapters WHERE book_id=? AND volume_index=?", (book_id, volume_index))
+        self.set_volume_txt_only(book_id, volume_index, False)
+
     # --- Book CRUD ---
     def upsert_book(
         self,
