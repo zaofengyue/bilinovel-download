@@ -68,6 +68,7 @@ class TaskManager:
         self.reports: list[dict[str, Any]] = []
         self.current_job: dict[str, str] | None = None
         self.active_volume: tuple[str, int] | None = None
+        self.remaining_vols_in_current_job: set[tuple[str, int]] | None = None
         self.pending_queue: deque[dict[str, str]] = deque()
         self._catalog_cache: dict[tuple[str, str, str], tuple[float, Any]] = {}
         self._catalog_cache_ttl: float = 300.0  # 5 minutes
@@ -118,13 +119,15 @@ class TaskManager:
         self._catalog_cache[key] = (time.monotonic(), cat)
 
     def get_protected_volumes(self) -> set[tuple[str, int]]:
-        """Volumes currently being downloaded or queued (must not be deleted mid-run)."""
+        """Volumes currently being downloaded or not yet started (already-finished volumes can be deleted)."""
         protected: set[tuple[str, int]] = set()
         if not self.running:
             return protected
         if self.active_volume is not None:
             protected.add(self.active_volume)
-        if self.current_job:
+        if self.remaining_vols_in_current_job is not None:
+            protected.update(self.remaining_vols_in_current_job)
+        elif self.current_job:
             for v in parse_volume_spec(self.current_job["volumes"]):
                 protected.add((str(self.current_job["book_id"]), v))
         for q in list(self.pending_queue):
@@ -374,6 +377,7 @@ class TaskManager:
                                     if getattr(cat, "copyright_removed", False):
                                         raise RuntimeError(f"《{cat.title}》在源站因版权问题已下架，无法下载")
                                     valid_vols = parse_volume_spec(v_spec, max_volume=len(cat.volumes))
+                                    self.remaining_vols_in_current_job = {(b_id, v) for v in valid_vols}
                                     for vol_idx in valid_vols:
                                         if self.cancel_event.is_set():
                                             break
@@ -388,6 +392,8 @@ class TaskManager:
                                             )
                                         finally:
                                             self.active_volume = None
+                                            if self.remaining_vols_in_current_job is not None:
+                                                self.remaining_vols_in_current_job.discard((b_id, vol_idx))
                                         vol_packed = rep.is_complete or (rep.epub_result is not None) or (rep.txt_result is not None)
                                         if vol_packed:
                                             self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
@@ -416,11 +422,14 @@ class TaskManager:
                                 except Exception as job_err:
                                     job_error_cnt += 1
                                     self.add_log("error", f"队列任务失败 (书号 {b_id}, 卷号 {v_spec}): {job_err}")
+                                finally:
+                                    self.remaining_vols_in_current_job = None
                         except Exception as e:
                             job_error_cnt += 1
                             self.add_log("error", f"任务异常终止: {e}")
                         finally:
                             self.active_volume = None
+                            self.remaining_vols_in_current_job = None
                             self.current_job = None
                             if scraper is not None:
                                 await scraper.close()
@@ -462,6 +471,7 @@ class TaskManager:
                 self.running = False
                 self.paused = False
                 self.active_volume = None
+                self.remaining_vols_in_current_job = None
                 self.current_job = None
                 self.pause_event.set()
                 self.paused_message = None
