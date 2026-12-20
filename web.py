@@ -628,13 +628,25 @@ class TaskManager:
                 raise
 
             async def _wait_closed() -> None:
+                saved_once = False
                 try:
                     if scraper.browser._context is not None:
                         while scraper.browser._context.pages:
+                            try:
+                                cnt = await scraper.persist_cookies_from_browser()
+                                if cnt > 0 and not saved_once:
+                                    saved_once = True
+                                    self.add_log("info", f"[文库] 已自动同步登录 Cookie ({cnt} 项) 至本地持久化文件")
+                            except Exception:
+                                pass
                             await asyncio.sleep(1.0)
                 except Exception:
                     pass
                 finally:
+                    try:
+                        await scraper.persist_cookies_from_browser()
+                    except Exception:
+                        pass
                     try:
                         await scraper.close()
                     finally:

@@ -388,6 +388,59 @@ class BrowserSession:
         finally:
             self._page_pool.put_nowait(page)
 
+    async def export_domain_cookies(self, domain_keyword: str) -> tuple[list[dict], str]:
+        """Export cookies matching `domain_keyword` (including session cookies) + User-Agent without launching browser."""
+        if self._context is None:
+            return [], ""
+        kw = (domain_keyword or "").strip().lower()
+        cookies = await self._context.cookies()
+        matched = [
+            c
+            for c in cookies
+            if not kw or kw in str(c.get("domain") or "").lower()
+        ]
+        ua = ""
+        try:
+            pages = [p for p in self._context.pages if not p.is_closed()]
+            if pages:
+                ua = str(await pages[0].evaluate("() => navigator.userAgent"))
+        except Exception:
+            pass
+        return matched, ua
+
+    async def import_cookies(self, cookies: list[dict]) -> int:
+        """Inject persisted cookies (including session cookies) into the active browser context."""
+        if self._context is None or not cookies:
+            return 0
+        sanitized: list[dict] = []
+        for c in cookies:
+            name = c.get("name")
+            value = c.get("value")
+            domain = c.get("domain")
+            if not name or value is None or not domain:
+                continue
+            item: dict = {
+                "name": str(name),
+                "value": str(value),
+                "domain": str(domain),
+                "path": str(c.get("path") or "/"),
+            }
+            if c.get("httpOnly") is not None:
+                item["httpOnly"] = bool(c["httpOnly"])
+            if c.get("secure") is not None:
+                item["secure"] = bool(c["secure"])
+            same_site = c.get("sameSite")
+            if same_site in ("Strict", "Lax", "None"):
+                item["sameSite"] = same_site
+            exp = c.get("expires")
+            if isinstance(exp, (int, float)) and exp > 0:
+                item["expires"] = float(exp)
+            sanitized.append(item)
+        if not sanitized:
+            return 0
+        await self._context.add_cookies(sanitized)
+        return len(sanitized)
+
     async def fetch_binary_via_browser(self, url: str, referer_origin: str | None = None) -> bytes:
         """Fallback: fetch an image binary via Playwright's APIRequestContext (shares browser cookies, bypasses CORS)."""
         await self.start()

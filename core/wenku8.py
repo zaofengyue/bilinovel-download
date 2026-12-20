@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html as html_lib
+import json
 import random
 import re
 from dataclasses import dataclass, field
@@ -11,11 +12,13 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from .config import AppConfig, SOURCE_WENKU8, make_book_key, split_book_key
+from .config import AppConfig, BASE_DIR, SOURCE_WENKU8, make_book_key, split_book_key
 from .epub_builder import build_volume_epub
 from .storage import ChapterRecord, StateStore, atomic_write_text
 from .text_cleaner import HTML_PARSER, normalize_image_url, strip_illegal_xml_chars
 from .txt_exporter import build_volume_txt
+
+WENKU8_COOKIES_PATH = BASE_DIR / "wenku8_cookies.json"
 
 VERIFICATION_MARKERS = (
     "Just a moment",
@@ -44,9 +47,43 @@ LOGIN_MARKERS = (
     "請先登錄",
     "必须登录后",
     "必須登錄後",
-    "用户登录",
-    "用戶登錄",
+    "登录后才能",
+    "登錄後才能",
+    "尚未登录",
+    "尚未登錄",
 )
+
+
+def save_wenku8_cookies(cookies: list[dict], user_agent: str = "", path: Path | None = None) -> None:
+    target = path or WENKU8_COOKIES_PATH
+    payload = {
+        "user_agent": user_agent or "",
+        "cookies": cookies,
+    }
+    atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def load_wenku8_cookies(path: Path | None = None) -> tuple[list[dict], str]:
+    target = path or WENKU8_COOKIES_PATH
+    if not target.exists():
+        return [], ""
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("cookies"), list):
+            return [c for c in data["cookies"] if isinstance(c, dict)], str(data.get("user_agent") or "")
+    except Exception:
+        pass
+    return [], ""
+
+
+def format_cookies_header(cookies: list[dict]) -> str:
+    pairs: list[str] = []
+    for c in cookies:
+        name = c.get("name")
+        value = c.get("value")
+        if name and value is not None:
+            pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -96,20 +133,49 @@ def is_copyright_removed(html: str, require_short: bool = False) -> bool:
     return any(m in html for m in COPYRIGHT_MARKERS)
 
 
+def _extract_html_title(html: str) -> str:
+    if not html:
+        return ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", html_lib.unescape(m.group(1))).strip()
+
+
 def is_login_required(html: str, url: str = "") -> bool:
     low_url = (url or "").lower()
     if "/login.php" in low_url:
         return True
     if not html:
         return False
-    # Only flag login page when main novel content/catalog containers are absent
-    if ('id="content"' in html and "class=\"vcss\"" not in html and len(html) > 2000):
-        # Chapter page has #content; verify it isn't a login form
-        if 'name="username"' not in html and 'name="password"' not in html:
+
+    # Never misclassify real book detail, catalog, or chapter pages as login walls
+    if "og:novel:book_name" in html or "小说作者：" in html or "小说作者:" in html:
+        return False
+    if 'class="vcss"' in html and 'class="ccss"' in html:
+        return False
+    if "vcss" in html and "ccss" in html and "<a " in html:
+        return False
+
+    soup = BeautifulSoup(html, HTML_PARSER)
+    content_div = soup.find("div", id="content")
+    if content_div is not None:
+        has_login_form_in_content = bool(
+            content_div.find("input", {"name": "password"})
+            and content_div.find("form", action=re.compile(r"login\.php", re.I))
+        )
+        if not has_login_form_in_content and len(content_div.get_text(" ", strip=True)) > 80:
             return False
-    if 'name="password"' in html and ('login.php' in html.lower() or any(m in html for m in LOGIN_MARKERS)):
-        return True
-    return any(m in html for m in LOGIN_MARKERS) and len(html) < 8000
+
+    # True login form page (e.g. redirected to /login.php or server returned login form HTML)
+    for form in soup.find_all("form"):
+        action = str(form.get("action") or "").lower()
+        if "login.php" in action and form.find("input", {"name": "password"}):
+            return True
+
+    # Short explicit login prompt page
+    body_text = soup.get_text(" ", strip=True)
+    return len(body_text) < 2000 and any(m in body_text for m in LOGIN_MARKERS)
 
 
 def parse_wenku8_book_meta(main_html: str, origin: str) -> dict:
@@ -363,6 +429,8 @@ class Wenku8Scraper:
             on_log=on_log,
         )
         self._browser_started = False
+        self._cookies_injected = False
+        self._prefer_browser = False
         self._http_client = None
 
     def _log(self, level: str, msg: str) -> None:
@@ -408,47 +476,87 @@ class Wenku8Scraper:
             )
         return self._http_client
 
-    async def _fetch_html(self, url: str) -> str:
-        """Try lightweight httpx first (reusing keep-alive client); fall back to BrowserSession on CF/403/login."""
-        headers = {
-            "User-Agent": DEFAULT_UA,
-            "Referer": self.origin + "/",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-        }
-        if self._browser_started:
+    async def persist_cookies_from_browser(self) -> int:
+        """Persist current Wenku8 cookies (including session cookies) to disk so closing the browser never drops login."""
+        cookies, ua = await self.browser.export_domain_cookies("wenku8")
+        if not cookies:
+            return 0
+        save_wenku8_cookies(cookies, ua)
+        return len(cookies)
+
+    async def _ensure_browser_cookies_injected(self) -> None:
+        if self._cookies_injected:
+            return
+        cookies, _ = load_wenku8_cookies()
+        if cookies and self.browser._context is not None:
             try:
-                cookie_str, ua = await self.browser.get_cookies_header()
-                if cookie_str:
-                    headers["Cookie"] = cookie_str
-                if ua:
-                    headers["User-Agent"] = ua
+                cnt = await self.browser.import_cookies(cookies)
+                if cnt > 0:
+                    self._cookies_injected = True
             except Exception:
                 pass
 
-        last_err: Exception | None = None
-        read_timeout = max(20.0, float(self.config.page_timeout_ms) / 1000.0)
-        client = await self._get_http_client(read_timeout)
-        for attempt in range(1, min(3, max(1, self.config.max_retries)) + 1):
-            try:
-                resp = await client.get(url, headers=headers)
-                if resp.status_code in (403, 429, 503):
-                    raise RuntimeError(f"HTTP {resp.status_code}")
-                resp.raise_for_status()
-                text = decode_wenku8_bytes(resp.content, resp.headers.get("content-type"))
-                if any(m in text[:4000] for m in VERIFICATION_MARKERS):
-                    raise RuntimeError("遇到 Cloudflare 验证页面")
-                if not self._browser_started and is_login_required(text, str(resp.url)):
-                    raise RuntimeError("直连命中登录页，尝试读取持久化浏览器 Cookie")
-                return text
-            except Exception as e:
-                last_err = e
-                await asyncio.sleep(0.6 * attempt)
+    async def _fetch_html(self, url: str) -> str:
+        """Try lightweight httpx first (with persisted cookies); once 403/CF is hit, switch to browser directly."""
+        if not self._prefer_browser:
+            saved_cookies, saved_ua = load_wenku8_cookies()
+            headers = {
+                "User-Agent": saved_ua or DEFAULT_UA,
+                "Referer": self.origin + "/",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+            }
+            if saved_cookies:
+                c_str = format_cookies_header(saved_cookies)
+                if c_str:
+                    headers["Cookie"] = c_str
+            if self._browser_started:
+                try:
+                    cookie_str, ua = await self.browser.get_cookies_header()
+                    if cookie_str:
+                        headers["Cookie"] = cookie_str
+                    if ua:
+                        headers["User-Agent"] = ua
+                except Exception:
+                    pass
 
-        # Fallback to real Playwright browser (handles CF challenge & login cookies)
-        self._log("warning", f"文库直连失败 ({last_err})，自动切换浏览器抓取: {url}")
+            last_err: Exception | None = None
+            read_timeout = max(20.0, float(self.config.page_timeout_ms) / 1000.0)
+            client = await self._get_http_client(read_timeout)
+            for attempt in range(1, min(2, max(1, self.config.max_retries)) + 1):
+                try:
+                    resp = await client.get(url, headers=headers)
+                    if resp.status_code in (403, 429, 503):
+                        self._prefer_browser = True
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    resp.raise_for_status()
+                    text = decode_wenku8_bytes(resp.content, resp.headers.get("content-type"))
+                    if any(m in text[:4000] for m in VERIFICATION_MARKERS):
+                        self._prefer_browser = True
+                        raise RuntimeError("遇到 Cloudflare 验证页面")
+                    if is_login_required(text, str(resp.url)):
+                        self._prefer_browser = True
+                        raise RuntimeError("直连命中登录页，切换浏览器使用持久化 Cookie")
+                    return text
+                except Exception as e:
+                    last_err = e
+                    if self._prefer_browser:
+                        break
+                    await asyncio.sleep(0.5 * attempt)
+
+            self._log("warning", f"文库直连失败 ({last_err})，自动切换浏览器抓取: {url}")
+
+        # Fallback / primary browser mode (inject persisted session cookies before first navigation)
         self._browser_started = True
-        return await self.browser.fetch_html(url)
+        await self.browser.start()
+        await self._ensure_browser_cookies_injected()
+        html = await self.browser.fetch_html(url)
+        # Keep persisted cookies fresh (e.g. refreshed cf_clearance or session cookies)
+        try:
+            await self.persist_cookies_from_browser()
+        except Exception:
+            pass
+        return html
 
     async def fetch_catalog(self, book_id: str):
         from .scraper import BookCatalog, VolumeSummary
@@ -463,7 +571,9 @@ class Wenku8Scraper:
         self._log("info", f"[文库] 正在获取书籍信息: {main_url}")
         main_html = await self._fetch_html(main_url)
         if is_login_required(main_html, main_url):
-            raise LoginRequiredError("轻小说文库要求登录，请先在「设置 → 文库账号登录」中登录")
+            page_title = _extract_html_title(main_html)
+            self._log("warning", f"[文库] 书籍页判定为未登录 (title={page_title!r}, len={len(main_html)})")
+            raise LoginRequiredError("轻小说文库要求登录，请先在「设置 → 打开浏览器登录」中登录（登录时可勾选记住登录）")
         meta = parse_wenku8_book_meta(main_html, self.origin)
 
         volumes: list[VolumeSummary] = []
@@ -472,6 +582,8 @@ class Wenku8Scraper:
             self._log("info", f"[文库] 正在获取书籍目录: {cata_url}")
             cata_html = await self._fetch_html(cata_url)
             if is_login_required(cata_html, cata_url):
+                page_title = _extract_html_title(cata_html)
+                self._log("warning", f"[文库] 目录页判定为未登录 (title={page_title!r}, len={len(cata_html)})")
                 raise LoginRequiredError("轻小说文库要求登录才能查看目录")
             if is_copyright_removed(cata_html, require_short=True):
                 copyright_removed = True
