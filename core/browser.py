@@ -141,6 +141,10 @@ class ChapterPageSnapshot:
     page_links: list[str]
 
 
+class _RateLimitExhaustedError(RuntimeError):
+    pass
+
+
 class BrowserSession:
     """
     Playwright persistent browser manager for BiliNovel.
@@ -284,17 +288,21 @@ class BrowserSession:
 
     def _trigger_rate_limit_cooldown(self, status: int, attempt: int, is_cf_1015: bool = False) -> float:
         if is_cf_1015:
-            # Cloudflare Error 1015 usually needs a longer pause (~15-35s) to clear the burst window
-            delay = min(45.0, 14.0 + (attempt - 1) * 10.0 + random.uniform(1.0, 3.0))
+            # Cloudflare Error 1015 sliding-window cooldown schedule (seconds)
+            schedule = (10.0, 18.0, 26.0, 35.0, 40.0)
+            base = schedule[min(max(0, attempt - 1), len(schedule) - 1)]
+            delay = base + random.uniform(0.5, 2.0)
         else:
-            delay = min(24.0, 6.0 * attempt + random.uniform(0.5, 2.0))
+            schedule = (5.0, 10.0, 15.0, 20.0, 25.0)
+            base = schedule[min(max(0, attempt - 1), len(schedule) - 1)]
+            delay = base + random.uniform(0.5, 1.5)
         target = time.monotonic() + delay
         if target > self._rate_limit_until:
             self._rate_limit_until = target
             label = "Cloudflare Error 1015" if is_cf_1015 else f"HTTP {status}"
             self._log(
                 "warning",
-                f"站点返回 {label} 限流，所有标签页自动冷却 {delay:.1f}s 后重试（第 {attempt} 次）...",
+                f"站点返回 {label} 限流，所有标签页自动冷却 {delay:.1f}s 后重试（第 {attempt}/5 次）...",
             )
         return delay
 
@@ -363,7 +371,7 @@ class BrowserSession:
             attempt = 0
             max_retries = max(1, int(self.config.max_retries))
             auto_rl_attempts = 0
-            max_auto_rl = 3
+            max_auto_rl = 5
             human_attempts = 0
             max_human = 3
             while True:
@@ -378,15 +386,15 @@ class BrowserSession:
                             pass
                     title = await page.title()
                     html = await page.content()
-                    if self._is_pure_rate_limit(html, title, status=status) and auto_rl_attempts < max_auto_rl:
-                        auto_rl_attempts += 1
-                        self._trigger_rate_limit_cooldown(
-                            int(status or 429),
-                            auto_rl_attempts,
-                            is_cf_1015=self._is_cf_1015(html, title),
-                        )
-                        await self._wait_rate_limit()
-                        continue
+                    if self._is_pure_rate_limit(html, title, status=status):
+                        is_1015 = self._is_cf_1015(html, title)
+                        if auto_rl_attempts < max_auto_rl:
+                            auto_rl_attempts += 1
+                            self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts, is_cf_1015=is_1015)
+                            await self._wait_rate_limit()
+                            continue
+                        label = "Cloudflare Error 1015" if is_1015 else f"HTTP {status}"
+                        raise _RateLimitExhaustedError(f"站点持续限流 ({label})，已自动冷却重试 {max_auto_rl} 次仍未恢复，请稍后续传")
                     if await self._is_blocked_or_challenge(html, title, status=status):
                         if human_attempts >= max_human:
                             raise RuntimeError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
@@ -395,6 +403,8 @@ class BrowserSession:
                         continue
                     await self._sleep_interval()
                     return html
+                except _RateLimitExhaustedError:
+                    raise
                 except Exception as e:
                     last_err = e
                     attempt += 1
@@ -418,7 +428,7 @@ class BrowserSession:
             attempt = 0
             max_retries = max(1, int(self.config.max_retries))
             auto_rl_attempts = 0
-            max_auto_rl = 3
+            max_auto_rl = 5
             human_attempts = 0
             max_human = 3
             while True:
@@ -438,15 +448,15 @@ class BrowserSession:
                     if not data.get("found"):
                         title = str(data.get("title") or "")
                         full_html = str(data.get("fullHtml") or "")
-                        if self._is_pure_rate_limit(full_html, title, status=status) and auto_rl_attempts < max_auto_rl:
-                            auto_rl_attempts += 1
-                            self._trigger_rate_limit_cooldown(
-                                int(status or 429),
-                                auto_rl_attempts,
-                                is_cf_1015=self._is_cf_1015(full_html, title),
-                            )
-                            await self._wait_rate_limit()
-                            continue
+                        if self._is_pure_rate_limit(full_html, title, status=status):
+                            is_1015 = self._is_cf_1015(full_html, title)
+                            if auto_rl_attempts < max_auto_rl:
+                                auto_rl_attempts += 1
+                                self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts, is_cf_1015=is_1015)
+                                await self._wait_rate_limit()
+                                continue
+                            label = "Cloudflare Error 1015" if is_1015 else f"HTTP {status}"
+                            raise _RateLimitExhaustedError(f"站点持续限流 ({label})，已自动冷却重试 {max_auto_rl} 次仍未恢复，请稍后续传")
                         if await self._is_blocked_or_challenge(full_html, title, status=status):
                             if human_attempts >= max_human:
                                 raise RuntimeError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
@@ -464,6 +474,8 @@ class BrowserSession:
                         next_href=data.get("nextHref"),
                         page_links=[str(x) for x in (data.get("pageLinks") or []) if x],
                     )
+                except _RateLimitExhaustedError:
+                    raise
                 except Exception as e:
                     last_err = e
                     attempt += 1
