@@ -35,6 +35,7 @@ CHALLENGE_MARKERS = (
 RATE_LIMIT_MARKERS = (
     "429 Too Many Requests",
     "Error 1015",
+    "You are being rate limited",
 )
 
 # Combined generic titles/snippets indicating a Cloudflare challenge, rate-limit, or access-restricted page
@@ -281,14 +282,19 @@ class BrowserSession:
                 return
             await asyncio.sleep(min(0.5, rem))
 
-    def _trigger_rate_limit_cooldown(self, status: int, attempt: int) -> float:
-        delay = min(24.0, 6.0 * attempt + random.uniform(0.5, 2.0))
+    def _trigger_rate_limit_cooldown(self, status: int, attempt: int, is_cf_1015: bool = False) -> float:
+        if is_cf_1015:
+            # Cloudflare Error 1015 usually needs a longer pause (~15-35s) to clear the burst window
+            delay = min(45.0, 14.0 + (attempt - 1) * 10.0 + random.uniform(1.0, 3.0))
+        else:
+            delay = min(24.0, 6.0 * attempt + random.uniform(0.5, 2.0))
         target = time.monotonic() + delay
         if target > self._rate_limit_until:
             self._rate_limit_until = target
+            label = "Cloudflare Error 1015" if is_cf_1015 else f"HTTP {status}"
             self._log(
                 "warning",
-                f"站点返回 HTTP {status} 限流，所有标签页自动冷却 {delay:.1f}s 后重试（第 {attempt} 次）...",
+                f"站点返回 {label} 限流，所有标签页自动冷却 {delay:.1f}s 后重试（第 {attempt} 次）...",
             )
         return delay
 
@@ -300,25 +306,34 @@ class BrowserSession:
         combined = f"{title}\n{html[:4000]}"
         return any(marker in combined for marker in VERIFICATION_MARKERS)
 
+    def _is_cf_1015(self, html: str, title: str) -> bool:
+        combined = f"{title}\n{html[:4000]}"
+        return "Error 1015" in combined or "You are being rate limited" in combined
+
     def _is_pure_rate_limit(self, html: str, title: str, status: int | None = None) -> bool:
+        combined = f"{title}\n{html[:4000]}"
+        # Explicit rate-limit pages (e.g. Cloudflare Error 1015) take priority even if CF's
+        # error template also includes 'Access denied' or 'challenge-platform' scripts.
+        if any(marker in combined for marker in RATE_LIMIT_MARKERS):
+            return True
         if self._has_challenge_marker(html, title):
             return False
         if status in (429, 503):
             return True
-        combined = f"{title}\n{html[:4000]}"
-        return any(marker in combined for marker in RATE_LIMIT_MARKERS)
+        return False
 
     async def _is_blocked_or_challenge(self, html: str, title: str, status: int | None = None) -> bool:
         if status in (403, 429, 503, 520, 521, 522, 525):
             return True
         return self._has_verification_marker(html, title)
 
-    async def _handle_human_check(self, url: str, page=None) -> None:
+    async def _handle_human_check(self, url: str, page=None, status: int | None = None, title: str = "") -> None:
         async with self._human_check_lock:
             # If another concurrent tab just resolved the same verification burst within 5s, skip duplicate prompt
             if time.monotonic() - self._last_human_check_resolved_at < 5.0:
                 return
-            msg = f"访问 {url} 时遇到站点校验或限流页面。请在打开的浏览器窗口中手动完成验证后继续。"
+            diag = f" (status={status}, title={title!r})" if (status is not None or title) else ""
+            msg = f"访问 {url} 时遇到站点校验或限流页面{diag}。请在打开的浏览器窗口中手动完成验证后继续。"
             self._log("warning", msg)
             if self._on_pause_for_human:
                 self._allow_full_resources = True
@@ -360,11 +375,15 @@ class BrowserSession:
                     html = await page.content()
                     if self._is_pure_rate_limit(html, title, status=status) and auto_rl_attempts < max_auto_rl:
                         auto_rl_attempts += 1
-                        self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts)
+                        self._trigger_rate_limit_cooldown(
+                            int(status or 429),
+                            auto_rl_attempts,
+                            is_cf_1015=self._is_cf_1015(html, title),
+                        )
                         await self._wait_rate_limit()
                         continue
                     if await self._is_blocked_or_challenge(html, title, status=status):
-                        await self._handle_human_check(url, page=page)
+                        await self._handle_human_check(url, page=page, status=status, title=title)
                         continue
                     await self._sleep_interval()
                     return html
@@ -406,11 +425,15 @@ class BrowserSession:
                         full_html = str(data.get("fullHtml") or "")
                         if self._is_pure_rate_limit(full_html, title, status=status) and auto_rl_attempts < max_auto_rl:
                             auto_rl_attempts += 1
-                            self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts)
+                            self._trigger_rate_limit_cooldown(
+                                int(status or 429),
+                                auto_rl_attempts,
+                                is_cf_1015=self._is_cf_1015(full_html, title),
+                            )
                             await self._wait_rate_limit()
                             continue
                         if await self._is_blocked_or_challenge(full_html, title, status=status):
-                            await self._handle_human_check(url, page=page)
+                            await self._handle_human_check(url, page=page, status=status, title=title)
                             continue
                         raise ValueError(f"未在页面中找到正文容器 #TextContent (title={title!r}, status={status})")
 

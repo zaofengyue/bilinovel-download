@@ -552,18 +552,20 @@ class Wenku8Scraper:
                 pass
 
     async def _stagger_dispatch(self) -> None:
-        """Keep a gentle spacing between Wenku8 request starts so concurrent tabs don't burst into 429."""
+        """Keep a gentle spacing between Wenku8 request starts so concurrent tabs don't trip CF Error 1015."""
         async with self._dispatch_lock:
             now = asyncio.get_running_loop().time()
-            gap = random.uniform(0.6, 1.2)
+            gap = random.uniform(0.9, 1.5)
             wait_s = (self._last_dispatch_at + gap) - now
             if wait_s > 0:
                 await asyncio.sleep(wait_s)
             self._last_dispatch_at = asyncio.get_running_loop().time()
 
-    async def _fetch_html(self, url: str) -> str:
+    async def _fetch_html(self, url: str, log_label: str | None = None) -> str:
         """Try lightweight httpx first (with persisted cookies); once 403/CF is hit, switch to browser directly."""
         await self._stagger_dispatch()
+        if log_label:
+            self._log("info", log_label)
         if not self._prefer_browser:
             saved_cookies, saved_ua = load_wenku8_cookies()
             headers = {
@@ -827,8 +829,10 @@ class Wenku8Scraper:
                         completed_chaps += 1
                     return
 
-                self._log("info", f"  [文库] 抓取 ({idx + 1}/{total_chaps}) {rec.title}")
-                page_html = await self._fetch_html(rec.url)
+                page_html = await self._fetch_html(
+                    rec.url,
+                    log_label=f"  [文库] 抓取 ({idx + 1}/{total_chaps}) {rec.title}",
+                )
 
                 def _reg_img(url: str) -> str:
                     nonlocal first_image_seen
