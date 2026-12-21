@@ -347,9 +347,9 @@ class BrowserSession:
             if time.monotonic() - self._last_human_check_resolved_at < 5.0:
                 return
             diag = f" (status={status}, title={title!r})" if (status is not None or title) else ""
-            msg = f"访问 {url} 时遇到站点校验或限流页面{diag}。请在打开的浏览器窗口中手动完成验证后继续。"
-            self._log("warning", msg)
             if self._on_pause_for_human:
+                msg = f"访问 {url} 时遇到站点校验或限流页面{diag}。请在打开的浏览器窗口中手动完成验证后继续。"
+                self._log("warning", msg)
                 self._allow_full_resources = True
                 try:
                     # Reload once with full resources (images/fonts) enabled so challenge UI renders cleanly
@@ -364,6 +364,8 @@ class BrowserSession:
                     self._allow_full_resources = False
             else:
                 # Fallback if no interactive callback is provided: raise cleanly instead of infinite loop
+                msg = f"访问 {url} 时遇到站点校验或访问受限页面{diag}。当前模式未启用人工验证弹窗，已停止本次请求，请稍后重试或通过登录窗口刷新会话。"
+                self._log("warning", msg)
                 raise _HumanCheckExhaustedError(msg)
 
     async def fetch_html(self, url: str, wait_selector: str | None = None) -> str:
