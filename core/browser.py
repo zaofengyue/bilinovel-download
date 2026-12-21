@@ -145,6 +145,10 @@ class _RateLimitExhaustedError(RuntimeError):
     pass
 
 
+class _HumanCheckExhaustedError(RuntimeError):
+    pass
+
+
 class BrowserSession:
     """
     Playwright persistent browser manager for BiliNovel.
@@ -314,8 +318,9 @@ class BrowserSession:
         combined = f"{title}\n{html[:16000]}"
         return any(marker in combined for marker in VERIFICATION_MARKERS)
 
-    def _is_cf_1015(self, html: str, title: str) -> bool:
-        combined = f"{title}\n{html[:16000]}"
+    def _is_cf_1015(self, html: str, title: str, status: int | None = None) -> bool:
+        sample = html if status in (429, 503) else html[:16000]
+        combined = f"{title}\n{sample}"
         return "Error 1015" in combined or "You are being rate limited" in combined
 
     def _is_pure_rate_limit(self, html: str, title: str, status: int | None = None) -> bool:
@@ -359,7 +364,7 @@ class BrowserSession:
                     self._allow_full_resources = False
             else:
                 # Fallback if no interactive callback is provided: raise cleanly instead of infinite loop
-                raise RuntimeError(msg)
+                raise _HumanCheckExhaustedError(msg)
 
     async def fetch_html(self, url: str, wait_selector: str | None = None) -> str:
         """Navigate to URL with retries, timeout, and human-check pause handling."""
@@ -387,23 +392,23 @@ class BrowserSession:
                     title = await page.title()
                     html = await page.content()
                     if self._is_pure_rate_limit(html, title, status=status):
-                        is_1015 = self._is_cf_1015(html, title)
+                        is_1015 = self._is_cf_1015(html, title, status=status)
                         if auto_rl_attempts < max_auto_rl:
                             auto_rl_attempts += 1
                             self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts, is_cf_1015=is_1015)
                             await self._wait_rate_limit()
                             continue
-                        label = "Cloudflare Error 1015" if is_1015 else f"HTTP {status}"
+                        label = "Cloudflare Error 1015" if is_1015 else (f"HTTP {status}" if status is not None else "限流页")
                         raise _RateLimitExhaustedError(f"站点持续限流 ({label})，已自动冷却重试 {max_auto_rl} 次仍未恢复，请稍后续传")
                     if await self._is_blocked_or_challenge(html, title, status=status):
                         if human_attempts >= max_human:
-                            raise RuntimeError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
+                            raise _HumanCheckExhaustedError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
                         human_attempts += 1
                         await self._handle_human_check(url, page=page, status=status, title=title)
                         continue
                     await self._sleep_interval()
                     return html
-                except _RateLimitExhaustedError:
+                except (_RateLimitExhaustedError, _HumanCheckExhaustedError):
                     raise
                 except Exception as e:
                     last_err = e
@@ -449,17 +454,17 @@ class BrowserSession:
                         title = str(data.get("title") or "")
                         full_html = str(data.get("fullHtml") or "")
                         if self._is_pure_rate_limit(full_html, title, status=status):
-                            is_1015 = self._is_cf_1015(full_html, title)
+                            is_1015 = self._is_cf_1015(full_html, title, status=status)
                             if auto_rl_attempts < max_auto_rl:
                                 auto_rl_attempts += 1
                                 self._trigger_rate_limit_cooldown(int(status or 429), auto_rl_attempts, is_cf_1015=is_1015)
                                 await self._wait_rate_limit()
                                 continue
-                            label = "Cloudflare Error 1015" if is_1015 else f"HTTP {status}"
+                            label = "Cloudflare Error 1015" if is_1015 else (f"HTTP {status}" if status is not None else "限流页")
                             raise _RateLimitExhaustedError(f"站点持续限流 ({label})，已自动冷却重试 {max_auto_rl} 次仍未恢复，请稍后续传")
                         if await self._is_blocked_or_challenge(full_html, title, status=status):
                             if human_attempts >= max_human:
-                                raise RuntimeError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
+                                raise _HumanCheckExhaustedError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
                             human_attempts += 1
                             await self._handle_human_check(url, page=page, status=status, title=title)
                             continue
@@ -474,7 +479,7 @@ class BrowserSession:
                         next_href=data.get("nextHref"),
                         page_links=[str(x) for x in (data.get("pageLinks") or []) if x],
                     )
-                except _RateLimitExhaustedError:
+                except (_RateLimitExhaustedError, _HumanCheckExhaustedError):
                     raise
                 except Exception as e:
                     last_err = e
