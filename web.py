@@ -91,7 +91,7 @@ class TaskManager:
                 self.store,
                 on_log=self.add_log,
                 on_progress=on_prog,
-                on_pause_for_human=self.pause_for_human,
+                on_pause_for_human=None,
             )
         return BiliNovelScraper(
             self.config,
