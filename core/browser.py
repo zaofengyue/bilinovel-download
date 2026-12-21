@@ -299,19 +299,20 @@ class BrowserSession:
         return delay
 
     def _has_challenge_marker(self, html: str, title: str) -> bool:
-        combined = f"{title}\n{html[:4000]}"
+        combined = f"{title}\n{html[:16000]}"
         return any(marker in combined for marker in CHALLENGE_MARKERS)
 
     def _has_verification_marker(self, html: str, title: str) -> bool:
-        combined = f"{title}\n{html[:4000]}"
+        combined = f"{title}\n{html[:16000]}"
         return any(marker in combined for marker in VERIFICATION_MARKERS)
 
     def _is_cf_1015(self, html: str, title: str) -> bool:
-        combined = f"{title}\n{html[:4000]}"
+        combined = f"{title}\n{html[:16000]}"
         return "Error 1015" in combined or "You are being rate limited" in combined
 
     def _is_pure_rate_limit(self, html: str, title: str, status: int | None = None) -> bool:
-        combined = f"{title}\n{html[:4000]}"
+        sample = html if status in (429, 503) else html[:16000]
+        combined = f"{title}\n{sample}"
         # Explicit rate-limit pages (e.g. Cloudflare Error 1015) take priority even if CF's
         # error template also includes 'Access denied' or 'challenge-platform' scripts.
         if any(marker in combined for marker in RATE_LIMIT_MARKERS):
@@ -359,9 +360,13 @@ class BrowserSession:
         page = await self._page_pool.get()
         try:
             last_err: Exception | None = None
+            attempt = 0
+            max_retries = max(1, int(self.config.max_retries))
             auto_rl_attempts = 0
             max_auto_rl = 3
-            for attempt in range(1, max(self.config.max_retries, 4) + 1):
+            human_attempts = 0
+            max_human = 3
+            while True:
                 try:
                     await self._wait_rate_limit()
                     resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
@@ -383,14 +388,20 @@ class BrowserSession:
                         await self._wait_rate_limit()
                         continue
                     if await self._is_blocked_or_challenge(html, title, status=status):
+                        if human_attempts >= max_human:
+                            raise RuntimeError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
+                        human_attempts += 1
                         await self._handle_human_check(url, page=page, status=status, title=title)
                         continue
                     await self._sleep_interval()
                     return html
                 except Exception as e:
                     last_err = e
+                    attempt += 1
+                    if attempt >= max_retries:
+                        break
                     backoff = min(15.0, (2 ** (attempt - 1)) + random.uniform(0.5, 1.5))
-                    self._log("warning", f"页面加载失败 (第 {attempt}/{self.config.max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
+                    self._log("warning", f"页面加载失败 (第 {attempt}/{max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
                     await asyncio.sleep(backoff)
 
             raise RuntimeError(f"多次重试后仍无法加载页面 {url}: {last_err}")
@@ -404,9 +415,13 @@ class BrowserSession:
         page = await self._page_pool.get()
         try:
             last_err: Exception | None = None
+            attempt = 0
+            max_retries = max(1, int(self.config.max_retries))
             auto_rl_attempts = 0
             max_auto_rl = 3
-            for attempt in range(1, max(self.config.max_retries, 4) + 1):
+            human_attempts = 0
+            max_human = 3
+            while True:
                 try:
                     await self._wait_rate_limit()
                     resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.config.page_timeout_ms)
@@ -433,6 +448,9 @@ class BrowserSession:
                             await self._wait_rate_limit()
                             continue
                         if await self._is_blocked_or_challenge(full_html, title, status=status):
+                            if human_attempts >= max_human:
+                                raise RuntimeError(f"连续 {max_human} 次人工验证后仍被拦截 (status={status}, title={title!r})")
+                            human_attempts += 1
                             await self._handle_human_check(url, page=page, status=status, title=title)
                             continue
                         raise ValueError(f"未在页面中找到正文容器 #TextContent (title={title!r}, status={status})")
@@ -448,8 +466,11 @@ class BrowserSession:
                     )
                 except Exception as e:
                     last_err = e
+                    attempt += 1
+                    if attempt >= max_retries:
+                        break
                     backoff = min(15.0, (2 ** (attempt - 1)) + random.uniform(0.5, 1.5))
-                    self._log("warning", f"正文页抓取失败 (第 {attempt}/{self.config.max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
+                    self._log("warning", f"正文页抓取失败 (第 {attempt}/{max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
                     await asyncio.sleep(backoff)
 
             raise RuntimeError(f"多次重试后仍无法抓取正文页 {url}: {last_err}")
