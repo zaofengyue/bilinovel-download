@@ -1,0 +1,48 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ["beta"]
+    paths:
+      - "android/**"
+      - ".github/workflows/build-android.yml"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "构建类型（debug 可直接安装测试）"
+        required: false
+        default: "debug"
+        type: choice
+        options:
+          - debug
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: novel-downloader-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
