@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import html as html_lib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -46,6 +49,21 @@ class ChapterRecord:
     warnings: list[str]
     error: str | None
 
+    def usable(self, color_title: str | None) -> bool:
+        if self.status != "done" or not self.content_path:
+            return False
+        try:
+            html = Path(self.content_path).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
+        if self.title != color_title and any("正文与图片均为空" in warning for warning in self.warnings):
+            return False
+        # A cover-only page can be empty after the cover has been extracted.
+        if color_title and self.title == color_title:
+            return True
+        text = html_lib.unescape(re.sub(r"<[^>]+>", "", html)).strip()
+        return bool(text or "{{IMG:" in html)
+
 
 @dataclass
 class ImageRecord:
@@ -60,12 +78,35 @@ class ImageRecord:
     height: int | None
     error: str | None
 
+    def usable(self) -> bool:
+        if self.status != "done" or not self.local_path:
+            return False
+        try:
+            stat = Path(self.local_path).stat()
+            return stat.st_size > 0 and _check_image(self.local_path, stat.st_size, stat.st_mtime_ns)
+        except (OSError, ValueError):
+            return False
+
+
+@lru_cache(maxsize=512)
+def _check_image(path: str, size: int, modified: int) -> bool:
+    # Key the cache on file metadata so a resume followed by packaging decodes only once.
+    from PIL import Image
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            image.load()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
+    return True
+
 
 class StateStore:
     """SQLite-backed state machine and local cache directory manager for resumable downloads."""
 
     def __init__(self, cache_dir: str | Path) -> None:
-        self.cache_dir = Path(cache_dir)
+        self.cache_dir = Path(cache_dir).resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.cache_dir / "state.db"
         self._init_db()
@@ -74,7 +115,6 @@ class StateStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         try:
             with conn:
@@ -84,6 +124,7 @@ class StateStore:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS books (
@@ -137,8 +178,24 @@ class StateStore:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (book_id, volume_index, image_key)
                 );
+                CREATE INDEX IF NOT EXISTS images_url ON images(book_id, volume_index, url);
                 """
             )
+
+    def _relative_path(self, value: str) -> str:
+        path = Path(value).resolve()
+        return path.relative_to(self.cache_dir).as_posix() if path.is_relative_to(self.cache_dir) else str(path)
+
+    def _cache_path(self, row: sqlite3.Row, field: str, folder: str) -> str | None:
+        value = row[field]
+        if not value:
+            return None
+        path = Path(value)
+        # Rebase old absolute paths only when they match this volume's layout.
+        parent = Path(f"book_{row['book_id']}") / f"vol_{row['volume_index']:03d}" / folder
+        if path.parent.parts[-3:] == parent.parts:
+            return str(self.cache_dir / parent / path.name)
+        return str(path) if path.is_absolute() else None
 
     def volume_dir(self, book_id: str, volume_index: int) -> Path:
         p = self.cache_dir / f"book_{book_id}" / f"vol_{volume_index:03d}"
@@ -279,18 +336,75 @@ class StateStore:
             return [dict(r) for r in rows]
 
     # --- Chapter CRUD ---
+    _INSERT_CHAPTER = """
+        INSERT INTO chapters (book_id, volume_index, chapter_index, title, url, status, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?)
+        ON CONFLICT(book_id, volume_index, chapter_index) DO UPDATE SET
+            title=excluded.title, url=excluded.url, updated_at=excluded.updated_at,
+            status='pending', content_path=NULL, page_count=0, warnings_json='[]', error=NULL
+        WHERE chapters.url != excluded.url OR chapters.title != excluded.title
+    """
+
     def ensure_chapter(self, book_id: str, volume_index: int, chapter_index: int, title: str, url: str) -> None:
         with self._connect() as conn:
+            conn.execute(self._INSERT_CHAPTER, (book_id, volume_index, chapter_index, title, url, time.time()))
+
+    def sync_chapters(
+        self, book_id: str, volume_index: int, chapters: list[tuple[str, str]], color_title: str
+    ) -> None:
+        """Reconcile the snapshot atomically. Index-based filenames cannot be reused after a move."""
+        if not chapters:
+            raise ValueError("目录中本卷没有章节，请刷新目录后重试")
+        key = (book_id, volume_index)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute(
+                "SELECT * FROM chapters WHERE book_id=? AND volume_index=?", key
+            ).fetchall()
+            changed = any(
+                r["chapter_index"] >= len(chapters)
+                or chapters[r["chapter_index"]] != (r["title"], r["url"])
+                for r in old
+            )
             conn.execute(
-                """
-                INSERT INTO chapters (book_id, volume_index, chapter_index, title, url, status, updated_at)
-                VALUES (?, ?, ?, ?, ?, 'pending', ?)
-                ON CONFLICT(book_id, volume_index, chapter_index) DO UPDATE SET
-                    title=excluded.title,
-                    url=CASE WHEN chapters.status='done' THEN chapters.url ELSE excluded.url END,
-                    updated_at=excluded.updated_at
-                """,
-                (book_id, volume_index, chapter_index, title, url, time.time()),
+                "DELETE FROM chapters WHERE book_id=? AND volume_index=? AND chapter_index>=?",
+                (*key, len(chapters)),
+            )
+            now = time.time()
+            conn.executemany(self._INSERT_CHAPTER, (
+                (*key, i, title, url, now) for i, (title, url) in enumerate(chapters)
+            ))
+            if changed:
+                # Homepage covers are independent of chapter HTML. A cover taken
+                # from the color chapter is still invalidated with that chapter.
+                keep = set()
+                book = conn.execute("SELECT cover_url FROM books WHERE book_id=?", (book_id,)).fetchone()
+                cover_url = book["cover_url"] if book else None
+                homepage_keys = {"cover_fallback"} if color_title else {"000", "cover_fallback"}
+                for row in conn.execute(
+                    "SELECT * FROM chapters WHERE book_id=? AND volume_index=? AND status='done'", key
+                ):
+                    path = self._cache_path(row, "content_path", "chapters")
+                    if path and Path(path).is_file():
+                        html = Path(path).read_text(encoding="utf-8", errors="replace")
+                        keep.update(re.findall(r"\{\{IMG:([A-Za-z0-9_-]+)\}\}", html))
+                        if color_title and row["title"] == color_title:
+                            keep.add("000")
+                images = conn.execute("SELECT image_key, url FROM images WHERE book_id=? AND volume_index=?", key)
+                obsolete = []
+                for img in images:
+                    image_key = img["image_key"]
+                    if image_key in homepage_keys and (not cover_url or img["url"] == cover_url):
+                        continue
+                    if image_key not in keep:
+                        obsolete.append((*key, image_key))
+                conn.executemany("DELETE FROM images WHERE book_id=? AND volume_index=? AND image_key=?", obsolete)
+
+    def mark_incomplete(self, book_id: str, volume_index: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE volumes SET status='incomplete', updated_at=? WHERE book_id=? AND volume_index=? AND status='downloading'",
+                (time.time(), book_id, volume_index),
             )
 
     def mark_chapter_done(
@@ -310,7 +424,7 @@ class StateStore:
                 WHERE book_id=? AND volume_index=? AND chapter_index=?
                 """,
                 (
-                    content_path,
+                    self._relative_path(content_path),
                     page_count,
                     json.dumps(warnings or [], ensure_ascii=False),
                     time.time(),
@@ -349,7 +463,7 @@ class StateStore:
                     title=r["title"],
                     url=r["url"],
                     status=r["status"],
-                    content_path=r["content_path"],
+                    content_path=self._cache_path(r, "content_path", "chapters"),
                     page_count=r["page_count"],
                     warnings=json.loads(r["warnings_json"]),
                     error=r["error"],
@@ -376,7 +490,7 @@ class StateStore:
                     VALUES (?, ?, ?, ?, 'pending', ?)
                     ON CONFLICT(book_id, volume_index, image_key) DO UPDATE SET
                         url=excluded.url,
-                        status=CASE WHEN images.status='done' THEN images.status ELSE 'pending' END,
+                        status='pending', local_path=NULL, mime_type=NULL, width=NULL, height=NULL, error=NULL,
                         updated_at=excluded.updated_at
                     """,
                     (book_id, volume_index, key, url, time.time()),
@@ -424,7 +538,7 @@ class StateStore:
                 SET status='done', local_path=?, mime_type=?, width=?, height=?, error=NULL, updated_at=?
                 WHERE book_id=? AND volume_index=? AND image_key=?
                 """,
-                (local_path, mime_type, width, height, time.time(), book_id, volume_index, image_key),
+                (self._relative_path(local_path), mime_type, width, height, time.time(), book_id, volume_index, image_key),
             )
 
     def mark_image_failed(self, book_id: str, volume_index: int, image_key: str, error: str) -> None:
@@ -455,7 +569,7 @@ class StateStore:
                     image_key=r["image_key"],
                     url=r["url"],
                     status=r["status"],
-                    local_path=r["local_path"],
+                    local_path=self._cache_path(r, "local_path", "images"),
                     mime_type=r["mime_type"],
                     width=r["width"],
                     height=r["height"],

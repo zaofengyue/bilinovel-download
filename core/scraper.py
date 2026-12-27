@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 
 from .browser import BrowserSession
 from .config import AppConfig, SOURCE_LINOVELIB
-from .epub_builder import EpubBuildResult, build_volume_epub
+from .volume import VolumeDownloadReport, _is_permanent_image_not_found_error, finish_volume, prepare_chapters
 from .image_downloader import ImageDownloader, validate_and_normalize_image
 from .storage import ChapterRecord, StateStore, atomic_write_bytes, atomic_write_text
 from .text_cleaner import (
@@ -21,7 +21,6 @@ from .text_cleaner import (
     normalize_image_url,
     validate_repaired_chapter_url,
 )
-from .txt_exporter import TxtBuildResult, build_volume_txt
 
 
 @dataclass
@@ -44,41 +43,6 @@ class BookCatalog:
     volumes: list[VolumeSummary]
     source: str = SOURCE_LINOVELIB
     copyright_removed: bool = False
-
-
-def _is_permanent_image_not_found_error(err: str) -> bool:
-    text = err or ""
-    return ("源站图片不存在" in text) or bool(re.search(r"\bhttp\s+(?:404|410)\b", text.lower()))
-
-
-@dataclass
-class VolumeDownloadReport:
-    book_id: str
-    book_title: str
-    volume_index: int
-    volume_name: str
-    total_chapters: int
-    done_chapters: int
-    failed_chapters: list[dict[str, str]]
-    total_images: int
-    done_images: int
-    failed_images: list[dict[str, str]]
-    warnings: list[str]
-    epub_result: EpubBuildResult | None = None
-    txt_result: TxtBuildResult | None = None
-    skip_images: bool = False
-
-    @property
-    def is_complete(self) -> bool:
-        if self.skip_images:
-            return not self.failed_chapters and self.done_chapters == self.total_chapters
-        return not self.failed_chapters and not self.failed_images and self.done_chapters == self.total_chapters
-
-    @property
-    def only_dead_images_failed(self) -> bool:
-        if self.skip_images or self.failed_chapters or self.done_chapters != self.total_chapters or not self.failed_images:
-            return False
-        return all(_is_permanent_image_not_found_error(img.get("error", "")) for img in self.failed_images)
 
 
 class BiliNovelScraper:
@@ -228,9 +192,11 @@ class BiliNovelScraper:
                     continue
                 chap_title = li.get_text(strip=True)
                 href = str(a.get("href") or "").strip()
-                chap_url = href if href.startswith("javascript") else urljoin(self.origin, href)
+                chap_url = href if _is_broken_url(href) else urljoin(self.origin, href)
                 chapters.append((chap_title, chap_url))
 
+            if not chapters:
+                raise ValueError(f"《{vol_name}》未解析到章节，请刷新目录")
             volumes.append(
                 VolumeSummary(
                     volume_index=idx,
@@ -239,6 +205,8 @@ class BiliNovelScraper:
                     chapters=chapters,
                 )
             )
+        if not volumes:
+            raise ValueError("未解析到任何分卷，请刷新目录")
         return volumes
 
     async def download_volume(
@@ -297,23 +265,18 @@ class BiliNovelScraper:
         want_txt = export_fmt in ("txt", "both")
         skip_images = not want_epub
 
-        # If this volume was previously downloaded in TXT-only mode (skipped images),
-        # reset chapter cache when upgrading to EPUB so illustrations & cover are fetched cleanly.
-        if want_epub and self.store.is_volume_txt_only(book_id, volume_index):
-            self._log("info", "检测到本卷上次为仅 TXT 模式（未抓取插图），正在重置章节缓存以补全插图与封面...")
-            self.store.reset_volume_chapters(book_id, volume_index)
-        elif skip_images:
-            self.store.set_volume_txt_only(book_id, volume_index, True)
-
-        # Reuse any previously repaired valid URLs from SQLite BEFORE ensure_chapter overwrites non-done rows
+        # Reuse repaired links only for the same chapter and never duplicate an active link.
         existing_records = self.store.get_chapters(book_id, volume_index)
         for idx, rec in enumerate(existing_records):
-            if idx < len(chap_urls) and _is_broken_url(chap_urls[idx]) and not _is_broken_url(rec.url):
+            if (idx < len(chap_urls) and idx == rec.chapter_index and rec.title == chap_titles[idx]
+                    and _is_broken_url(chap_urls[idx]) and not _is_broken_url(rec.url)
+                    and rec.url not in chap_urls):
                 chap_urls[idx] = rec.url
 
-        # Register chapters in SQLite (preserving already-done chapters and recovered URLs)
-        for idx, (t, u) in enumerate(zip(chap_titles, chap_urls)):
-            self.store.ensure_chapter(book_id, volume_index, idx, t, u)
+        records = await asyncio.to_thread(
+            prepare_chapters, self.store, book_id, volume_index, list(zip(chap_titles, chap_urls)),
+            color_chapter_title, skip_images,
+        )
 
         # Repair broken chapter URLs before scraping
         forward_repair_indices = await self._repair_chapter_urls(book_id, volume_index, chap_titles, chap_urls)
@@ -324,7 +287,6 @@ class BiliNovelScraper:
             self._log("info", "本卷无插图页，已使用书籍主页封面作为本卷封面 (000)")
 
         chapters_dir = self.store.chapters_dir(book_id, volume_index)
-        records = self.store.get_chapters(book_id, volume_index)
         total_chaps = len(records)
         all_warnings: list[str] = []
         completed_chaps = 0
@@ -342,7 +304,7 @@ class BiliNovelScraper:
                 return
 
             # Resume check: skip already completed chapters whose file still exists
-            if rec.status == "done" and rec.content_path and Path(rec.content_path).exists():
+            if rec.status == "done":
                 self._log("info", f"[跳过已缓存] ({idx + 1}/{total_chaps}) {rec.title}")
                 # Even when skipped from cache, still perform forward link repair if the next chapter is broken!
                 if idx in forward_repair_indices and idx + 1 < total_chaps and _is_broken_url(chap_urls[idx + 1]):
@@ -516,93 +478,10 @@ class BiliNovelScraper:
                 if not has_done_cover and not already_dead_same_url:
                     await self._try_fetch_fallback_cover(book_id, volume_index, catalog.cover_url)
 
-        # Build completion report
-        report = self._build_report(book_id, catalog.title, volume_index, vol.volume_name, all_warnings, skip_images=skip_images)
-
-        can_auto_pack = report.is_complete or (not skip_images and report.only_dead_images_failed)
-        if can_auto_pack and not (cancel_event and cancel_event.is_set()):
-            epub_path_str: str | None = None
-            if want_epub:
-                if report.only_dead_images_failed:
-                    dead_cnt = len(report.failed_images)
-                    self._log(
-                        "warning",
-                        f"所有章节已完成，仅 {dead_cnt} 张插图为源站 404/410 死链，自动跳过失效图片并构建 EPUB...",
-                    )
-                    report.warnings.append(f"已自动跳过 {dead_cnt} 张源站 404/410 失效插图")
-                else:
-                    self._log("info", "所有章节与插图均已校验通过，开始构建 EPUB...")
-                self._emit_progress(
-                    {
-                        "stage": "packing",
-                        "book_id": book_id,
-                        "volume_index": volume_index,
-                        "current": 1,
-                        "total": 1,
-                        "message": "正在打包并自检 EPUB...",
-                    }
-                )
-                epub_result = build_volume_epub(
-                    self.store,
-                    book_id,
-                    volume_index,
-                    Path(self.config.out_dir),
-                    allow_incomplete=report.only_dead_images_failed,
-                    text_convert=self.config.text_convert,
-                )
-                report.epub_result = epub_result
-                epub_path_str = str(epub_result.epub_path)
-                self._log(
-                    "info",
-                    f"EPUB 生成并通过自检: {epub_result.epub_path} ({epub_result.chapter_count} 章, {epub_result.image_count} 图)",
-                )
-
-            if want_txt:
-                self._emit_progress(
-                    {
-                        "stage": "packing",
-                        "book_id": book_id,
-                        "volume_index": volume_index,
-                        "current": 1,
-                        "total": 1,
-                        "message": "正在导出 UTF-8 TXT...",
-                    }
-                )
-                txt_result = build_volume_txt(
-                    self.store,
-                    book_id,
-                    volume_index,
-                    Path(self.config.out_dir),
-                    allow_incomplete=False,
-                    text_convert=self.config.text_convert,
-                )
-                report.txt_result = txt_result
-                self._log(
-                    "info",
-                    f"TXT 导出完成: {txt_result.txt_path} ({txt_result.chapter_count} 章, {txt_result.char_count} 字)",
-                )
-
-            self.store.upsert_volume(
-                book_id=book_id,
-                volume_index=volume_index,
-                volume_name=vol.volume_name,
-                status="done",
-                epub_path=epub_path_str,
-            )
-        else:
-            self.store.upsert_volume(
-                book_id=book_id,
-                volume_index=volume_index,
-                volume_name=vol.volume_name,
-                status="incomplete",
-            )
-            self._log(
-                "warning",
-                f"本卷未全部成功（失败章节: {len(report.failed_chapters)}, 失败图片: {len(report.failed_images)}），"
-                "暂不打包残缺文件，请使用「重试失败项」继续。",
-            )
-
-        return report
+        return await finish_volume(
+            self.store, self.config, book_id, catalog.title, volume_index, vol.volume_name,
+            all_warnings, export_fmt, cancel_event, self._log, self._emit_progress,
+        )
 
     async def _repair_chapter_urls(
         self, book_id: str, volume_index: int, chap_titles: list[str], chap_urls: list[str]
@@ -677,16 +556,26 @@ class BiliNovelScraper:
                 is_cover_first_image=is_color_chap,
                 site_origin=self.origin,
             )
+            if cleaned.empty and not (is_color_chap and skip_images):
+                raise ValueError(f"正文第 {page_no} 页为空，请重试")
             pages_html.append(cleaned.paragraphs_html)
             for w in cleaned.warnings:
                 warnings.append(f"{title} 第{page_no}页: {w}")
 
             # Check if next paginated page (e.g. xxx_2.html) exists in page links (exact path match)
             expected_next_path = re.sub(r"\.html$", f"_{page_no + 1}.html", urlparse(start_url).path)
-            if any(urlparse(urljoin(current_url, link)).path == expected_next_path for link in snap.page_links):
+            links = [*snap.page_links, snap.next_href]
+            if expected_next_path == urlparse(start_url).path:
+                raise ValueError(f"章节地址格式异常: {start_url}")
+            if any(link and urlparse(urljoin(current_url, link)).path == expected_next_path for link in links):
                 page_no += 1
                 current_url = urljoin(self.origin, expected_next_path)
             else:
+                if snap.next_href:
+                    next_path = urlparse(urljoin(current_url, snap.next_href)).path
+                    stem = urlparse(start_url).path.removesuffix(".html")
+                    if re.fullmatch(re.escape(stem) + r"_\d+\.html", next_path):
+                        raise ValueError(f"第 {page_no} 页后分页不连续，请重试")
                 if need_next_chap_url and snap.next_href and not _is_broken_url(snap.next_href):
                     next_chap_url = urljoin(self.origin, snap.next_href)
                 break
@@ -704,10 +593,8 @@ class BiliNovelScraper:
             try:
                 import httpx
 
-                cookie_str, ua = await self.browser.get_cookies_header()
+                _, ua = await self.browser.get_cookies_header()
                 headers = {"User-Agent": ua, "Referer": self.origin + "/"}
-                if cookie_str:
-                    headers["Cookie"] = cookie_str
                 async with httpx.AsyncClient(headers=headers, timeout=15.0, follow_redirects=True, http2=False) as client:
                     resp = await client.get(cover_url)
                     resp.raise_for_status()
@@ -719,7 +606,7 @@ class BiliNovelScraper:
                     raw = None
             if not raw:
                 return
-            final_bytes, ext, mime, w, h = validate_and_normalize_image(raw)
+            final_bytes, ext, mime, w, h = await asyncio.to_thread(validate_and_normalize_image, raw)
             actual_key = self.store.register_image(book_id, volume_index, cover_url, preferred_key="cover_fallback")
             img_dir = self.store.volume_dir(book_id, volume_index) / "images"
             img_dir.mkdir(parents=True, exist_ok=True)
@@ -729,47 +616,3 @@ class BiliNovelScraper:
             self._log("info", f"已使用书籍主页封面作为本卷兜底封面 [{actual_key}]: {cover_url}")
         except Exception:
             pass
-
-    def _build_report(
-        self,
-        book_id: str,
-        book_title: str,
-        volume_index: int,
-        volume_name: str,
-        warnings: list[str],
-        skip_images: bool = False,
-    ) -> VolumeDownloadReport:
-        chapters: list[ChapterRecord] = self.store.get_chapters(book_id, volume_index)
-        images = self.store.get_images(book_id, volume_index)
-
-        done_chaps = sum(1 for c in chapters if c.status == "done")
-        failed_chaps = [
-            {"index": str(c.chapter_index + 1), "title": c.title, "error": c.error or "未完成"}
-            for c in chapters
-            if c.status != "done"
-        ]
-        done_imgs = 0 if skip_images else sum(1 for i in images if i.status == "done")
-        failed_imgs = (
-            []
-            if skip_images
-            else [
-                {"key": i.image_key, "url": i.url, "error": i.error or "未完成"}
-                for i in images
-                if i.status != "done"
-            ]
-        )
-
-        return VolumeDownloadReport(
-            book_id=book_id,
-            book_title=book_title,
-            volume_index=volume_index,
-            volume_name=volume_name,
-            total_chapters=len(chapters),
-            done_chapters=done_chaps,
-            failed_chapters=failed_chaps,
-            total_images=0 if skip_images else len(images),
-            done_images=done_imgs,
-            failed_images=failed_imgs,
-            warnings=warnings,
-            skip_images=skip_images,
-        )

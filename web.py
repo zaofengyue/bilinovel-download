@@ -165,6 +165,8 @@ class TaskManager:
         self.progress = payload
 
     async def pause_for_human(self, message: str) -> None:
+        if self.running and self.cancel_event.is_set():
+            raise asyncio.CancelledError
         self.paused_message = message
         self._notify("需要人工验证", "检测到站点验证，请在 Edge 窗口中完成后点「继续下载」。")
         self.human_resume_event.clear()
@@ -228,12 +230,13 @@ class TaskManager:
                 cat = await scraper.fetch_catalog(book_key)
                 self.set_cached_catalog(book_key, cat)
                 done_vols: set[int] = set()
-                shelf_book = self.bookshelf.get_book(book_key)
+                shelf_book = self.bookshelf.sync_catalog(cat)
                 if shelf_book:
-                    done_vols.update(int(v) for v in shelf_book.get("downloaded_volumes", []))
-                for r in self.store.list_cached_volumes():
-                    if str(r["book_id"]) == book_key and r["status"] == "done":
-                        done_vols.add(int(r["volume_index"]))
+                    done_vols.update(shelf_book["downloaded_volumes"])
+                else:
+                    for r in self.store.list_cached_volumes():
+                        if str(r["book_id"]) == book_key and r["status"] == "done":
+                            done_vols.add(int(r["volume_index"]))
                 return {
                     "book_id": cat.book_id,
                     "raw_book_id": raw_id,
@@ -356,6 +359,7 @@ class TaskManager:
                                         if scraper is not None:
                                             await scraper.close()
                                         scraper = self._make_scraper(job_source, with_progress=True)
+                                        scraper.browser.cancel_event = self.cancel_event
                                         scraper_source = job_source
 
                                     cat = self.get_cached_catalog(b_id)
@@ -364,16 +368,7 @@ class TaskManager:
                                     else:
                                         cat = await scraper.fetch_catalog(b_id)
                                         self.set_cached_catalog(b_id, cat)
-                                    # Sync latest volume count if book is on bookshelf
-                                    if self.bookshelf.get_book(b_id):
-                                        self.bookshelf.upsert_book(
-                                            book_id=b_id,
-                                            title=cat.title,
-                                            author=cat.author,
-                                            publisher=cat.publisher,
-                                            latest_volume_count=len(cat.volumes),
-                                            cover_url=cat.cover_url,
-                                        )
+                                    self.bookshelf.sync_catalog(cat)
                                     if getattr(cat, "copyright_removed", False):
                                         raise RuntimeError(f"《{cat.title}》在源站因版权问题已下架，无法下载")
                                     valid_vols = parse_volume_spec(v_spec, max_volume=len(cat.volumes))
@@ -390,11 +385,19 @@ class TaskManager:
                                                 cancel_event=self.cancel_event,
                                                 pause_event=self.pause_event,
                                             )
+                                        except asyncio.CancelledError:
+                                            self.store.mark_incomplete(b_id, vol_idx)
+                                            raise
+                                        except Exception as exc:
+                                            self.store.mark_incomplete(b_id, vol_idx)
+                                            job_error_cnt += 1
+                                            self.add_log("error", f"书号 {b_id} 第 {vol_idx} 卷失败: {exc}")
+                                            continue
                                         finally:
                                             self.active_volume = None
                                             if self.remaining_vols_in_current_job is not None:
                                                 self.remaining_vols_in_current_job.discard((b_id, vol_idx))
-                                        vol_packed = rep.is_complete or (rep.epub_result is not None) or (rep.txt_result is not None)
+                                        vol_packed = rep.exported
                                         if vol_packed:
                                             self.bookshelf.mark_volume_downloaded(b_id, vol_idx)
                                         self.reports.append(
@@ -419,6 +422,9 @@ class TaskManager:
                                                 "txt_path": str(rep.txt_result.txt_path) if getattr(rep, "txt_result", None) else None,
                                             }
                                         )
+                                except asyncio.CancelledError:
+                                    if not self.cancel_event.is_set():
+                                        raise
                                 except Exception as job_err:
                                     job_error_cnt += 1
                                     self.add_log("error", f"队列任务失败 (书号 {b_id}, 卷号 {v_spec}): {job_err}")
@@ -496,10 +502,7 @@ class TaskManager:
                 "Referer": ref_origin + "/",
             }
             if source != SOURCE_WENKU8:
-                cookie_str, ua = await scraper.browser.get_cookies_header()
-                headers["User-Agent"] = ua
-                if cookie_str:
-                    headers["Cookie"] = cookie_str
+                _, headers["User-Agent"] = await scraper.browser.get_cookies_header()
             async with httpx.AsyncClient(headers=headers, timeout=15.0, follow_redirects=True, http2=False) as client:
                 resp = await client.get(cover_url)
                 resp.raise_for_status()
@@ -511,7 +514,7 @@ class TaskManager:
                 raw = None
         if raw:
             try:
-                final_bytes, _, _, _, _ = validate_and_normalize_image(raw)
+                final_bytes, _, _, _, _ = await asyncio.to_thread(validate_and_normalize_image, raw)
                 self.bookshelf.save_cover(book_id, final_bytes)
             except Exception:
                 pass
@@ -533,7 +536,7 @@ class TaskManager:
                     async with httpx.AsyncClient(headers=headers, timeout=12.0, follow_redirects=True, http2=False) as client:
                         resp = await client.get(cached_cat.cover_url)
                         resp.raise_for_status()
-                        final_bytes, _, _, _, _ = validate_and_normalize_image(resp.content)
+                        final_bytes, _, _, _, _ = await asyncio.to_thread(validate_and_normalize_image, resp.content)
                         self.bookshelf.save_cover(book_key, final_bytes)
                 except Exception:
                     pass
@@ -542,15 +545,7 @@ class TaskManager:
                 for r in self.store.list_cached_volumes()
                 if str(r["book_id"]) == book_key and r["status"] == "done"
             ]
-            return self.bookshelf.upsert_book(
-                book_id=book_key,
-                title=cached_cat.title,
-                author=cached_cat.author,
-                publisher=cached_cat.publisher,
-                latest_volume_count=len(cached_cat.volumes),
-                cover_url=cached_cat.cover_url,
-                initial_downloaded=cached_done,
-            )
+            return self.bookshelf.sync_catalog(cached_cat, add=True, initial_downloaded=cached_done)
 
         if self.running:
             raise HTTPException(status_code=409, detail="当前有下载任务正在运行，请等待完成或取消后再操作书架")
@@ -566,15 +561,7 @@ class TaskManager:
                     for r in self.store.list_cached_volumes()
                     if str(r["book_id"]) == book_key and r["status"] == "done"
                 ]
-                return self.bookshelf.upsert_book(
-                    book_id=book_key,
-                    title=cat.title,
-                    author=cat.author,
-                    publisher=cat.publisher,
-                    latest_volume_count=len(cat.volumes),
-                    cover_url=cat.cover_url,
-                    initial_downloaded=cached_done,
-                )
+                return self.bookshelf.sync_catalog(cat, add=True, initial_downloaded=cached_done)
             finally:
                 await scraper.close()
 
@@ -604,14 +591,7 @@ class TaskManager:
                             cat = await scraper.fetch_catalog(b_id)
                             self.set_cached_catalog(b_id, cat)
                             await self._fetch_cover_thumbnail(scraper, b_id, cat.cover_url)
-                            self.bookshelf.upsert_book(
-                                book_id=b_id,
-                                title=cat.title,
-                                author=cat.author,
-                                publisher=cat.publisher,
-                                latest_volume_count=len(cat.volumes),
-                                cover_url=cat.cover_url,
-                            )
+                            self.bookshelf.sync_catalog(cat)
                             checked += 1
                         except Exception as e:
                             self.add_log("warning", f"检查书架《{b.get('title', b_id)}》更新失败: {e}")
@@ -764,6 +744,8 @@ async def update_config(payload: ConfigUpdate) -> dict[str, Any]:
     if manager.config.max_interval_sec < manager.config.min_interval_sec:
         manager.config.max_interval_sec = manager.config.min_interval_sec
     manager.config.chapter_concurrency = max(1, min(4, int(manager.config.chapter_concurrency)))
+    manager.config.image_concurrency = max(1, min(12, int(manager.config.image_concurrency)))
+    manager.config.max_retries = max(1, min(10, int(manager.config.max_retries)))
     if manager.config.text_convert not in VALID_CONVERT_MODES:
         manager.config.text_convert = "none"
     if manager.config.export_format not in VALID_EXPORT_FORMATS:
@@ -1091,7 +1073,7 @@ async def api_bookshelf_open_dir(book_id: str) -> dict[str, Any]:
     for r in manager.store.list_cached_volumes():
         if str(r.get("book_id")) == b_id and r.get("epub_path"):
             parent = Path(str(r["epub_path"])).parent
-            if parent.is_dir():
+            if Path(r["epub_path"]).is_file():
                 target_dir = parent
                 break
 
@@ -1111,9 +1093,12 @@ async def api_bookshelf_open_dir(book_id: str) -> dict[str, Any]:
                     except Exception:
                         pass
             for cand in candidates:
-                cand_dir = out_root / sanitize_filename(cand)
-                if cand_dir.is_dir():
-                    target_dir = cand_dir
+                for name in (cand[:80], cand):
+                    cand_dir = out_root / sanitize_filename(name)
+                    if cand_dir.is_dir():
+                        target_dir = cand_dir
+                        break
+                if target_dir:
                     break
 
     if target_dir is None:
@@ -1138,6 +1123,6 @@ async def api_bookshelf_download_new(req: BookshelfDownloadNewRequest) -> dict[s
         if missing:
             queue.append((str(b["book_id"]), ",".join(str(v) for v in missing)))
     if not queue:
-        raise HTTPException(status_code=400, detail="当前站点没有需要下载的新卷")
+        raise HTTPException(status_code=400, detail="当前站点没有需要更新的卷")
     res = manager.start_download_queue(queue)
     return {**res, "books": len(queue)}

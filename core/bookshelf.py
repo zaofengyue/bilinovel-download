@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
+from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from .scraper import BookCatalog
 
 from .config import is_valid_book_key, split_book_key
 from .storage import atomic_write_bytes, atomic_write_text
@@ -55,6 +60,25 @@ class BookshelfStore:
         atomic_write_bytes(p, img_bytes)
         return p
 
+    def sync_catalog(self, catalog: BookCatalog, *, add: bool = False,
+                     initial_downloaded: list[int] | None = None) -> dict[str, Any] | None:
+        """Detect chapter additions, removals and reordering even when the volume count is unchanged."""
+        with self._lock:
+            existing = self.get_book(catalog.book_id)
+            if not existing and not add:
+                return None
+            if not catalog.volumes and existing:
+                return existing
+            signatures = {}
+            for vol in catalog.volumes:
+                rows = [(title, urlparse(url).path) for title, url in vol.chapters]
+                value = json.dumps([vol.volume_name, rows], ensure_ascii=False).encode("utf-8")
+                signatures[str(vol.volume_index)] = hashlib.sha256(value).hexdigest()
+            return self.upsert_book(
+                catalog.book_id, catalog.title, catalog.author, catalog.publisher, len(catalog.volumes),
+                catalog.cover_url, initial_downloaded if not existing else None, signatures,
+            )
+
     def upsert_book(
         self,
         book_id: str,
@@ -64,6 +88,7 @@ class BookshelfStore:
         latest_volume_count: int,
         cover_url: str | None = None,
         initial_downloaded: list[int] | None = None,
+        signatures: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         book_id = _validate_book_id(book_id)
         with self._lock:
@@ -72,6 +97,13 @@ class BookshelfStore:
             prev_downloaded = set(int(v) for v in existing.get("downloaded_volumes", []))
             if initial_downloaded:
                 prev_downloaded.update(int(v) for v in initial_downloaded)
+            previous = existing.get("volume_signatures", {})
+            if signatures is not None:
+                # Old books establish a baseline on the first check without losing their history.
+                prev_downloaded = {
+                    v for v in prev_downloaded if str(v) in signatures
+                    and previous.get(str(v), signatures[str(v)]) == signatures[str(v)]
+                }
             now = time.time()
             entry = {
                 "book_id": book_id,
@@ -81,6 +113,7 @@ class BookshelfStore:
                 "cover_url": cover_url or existing.get("cover_url"),
                 "latest_volume_count": max(int(latest_volume_count), 0),
                 "downloaded_volumes": sorted(prev_downloaded),
+                "volume_signatures": signatures if signatures is not None else previous,
                 "added_at": existing.get("added_at", now),
                 "checked_at": now,
             }
@@ -143,7 +176,7 @@ class BookshelfStore:
         done_in_range = sum(1 for v in range(1, total + 1) if v in done_set)
         source, raw_book_id = split_book_key(book_id)
         return {
-            **entry,
+            **{key: value for key, value in entry.items() if key != "volume_signatures"},
             "source": source,
             "raw_book_id": raw_book_id,
             "has_cover": self.cover_path(book_id).exists(),

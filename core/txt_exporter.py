@@ -6,7 +6,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-from .config import sanitize_filename
+from .config import export_path
 from .epub_builder import _convert_text, _get_converter
 from .storage import ChapterRecord, StateStore, atomic_write_text
 from .text_cleaner import HTML_PARSER, strip_illegal_xml_chars
@@ -85,7 +85,7 @@ def build_volume_txt(
         incomplete_chaps = [
             c
             for c in chapters
-            if c.status != "done" or not c.content_path or not Path(c.content_path).exists()
+            if not c.usable(color_title)
         ]
         if incomplete_chaps:
             raise ValueError(
@@ -104,7 +104,7 @@ def build_volume_txt(
 
     exported_count = 0
     for ch in chapters:
-        if ch.status != "done" or not ch.content_path or not Path(ch.content_path).exists():
+        if not ch.content_path or (allow_incomplete and not ch.usable(color_title)):
             continue
         raw_html = Path(ch.content_path).read_text(encoding="utf-8")
         plain = html_to_plain_text(raw_html)
@@ -121,10 +121,7 @@ def build_volume_txt(
 
     full_text = ("\n\n" + "=" * 40 + "\n\n").join(sections) + "\n"
 
-    book_dir = out_dir / sanitize_filename(conv_book_title)
-    book_dir.mkdir(parents=True, exist_ok=True)
-    out_filename = sanitize_filename(f"{conv_book_title}-{conv_vol_name}") + ".txt"
-    final_path = book_dir / out_filename
+    final_path = export_path(out_dir, conv_book_title, conv_vol_name, book_id, volume_index, "txt")
     atomic_write_text(final_path, full_text, encoding="utf-8")
 
     return TxtBuildResult(

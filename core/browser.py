@@ -149,6 +149,17 @@ class _HumanCheckExhaustedError(RuntimeError):
     pass
 
 
+async def sleep_or_cancel(seconds: float, cancel: asyncio.Event | None) -> None:
+    if cancel is None:
+        await asyncio.sleep(seconds)
+        return
+    try:
+        await asyncio.wait_for(cancel.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        return
+    raise asyncio.CancelledError("任务已取消")
+
+
 class BrowserSession:
     """
     Playwright persistent browser manager for BiliNovel.
@@ -176,6 +187,7 @@ class BrowserSession:
         self._allow_full_resources = False
         self._last_human_check_resolved_at = 0.0
         self._rate_limit_until = 0.0
+        self.cancel_event: asyncio.Event | None = None
 
     def _log(self, level: str, msg: str) -> None:
         if self._on_log:
@@ -281,14 +293,16 @@ class BrowserSession:
         lo = max(0.0, float(self.config.min_interval_sec))
         hi = max(lo, float(self.config.max_interval_sec))
         if hi > 0:
-            await asyncio.sleep(random.uniform(lo, hi))
+            await sleep_or_cancel(random.uniform(lo, hi), self.cancel_event)
 
     async def _wait_rate_limit(self) -> None:
         while True:
+            if self.cancel_event and self.cancel_event.is_set():
+                raise asyncio.CancelledError
             rem = self._rate_limit_until - time.monotonic()
             if rem <= 0:
                 return
-            await asyncio.sleep(min(0.5, rem))
+            await sleep_or_cancel(rem, self.cancel_event)
 
     def _trigger_rate_limit_cooldown(self, status: int, attempt: int, is_cf_1015: bool = False) -> float:
         if is_cf_1015:
@@ -419,7 +433,7 @@ class BrowserSession:
                         break
                     backoff = min(15.0, (2 ** (attempt - 1)) + random.uniform(0.5, 1.5))
                     self._log("warning", f"页面加载失败 (第 {attempt}/{max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
-                    await asyncio.sleep(backoff)
+                    await sleep_or_cancel(backoff, self.cancel_event)
 
             raise RuntimeError(f"多次重试后仍无法加载页面 {url}: {last_err}")
         finally:
@@ -490,36 +504,37 @@ class BrowserSession:
                         break
                     backoff = min(15.0, (2 ** (attempt - 1)) + random.uniform(0.5, 1.5))
                     self._log("warning", f"正文页抓取失败 (第 {attempt}/{max_retries} 次): {url} -> {e}，{backoff:.1f}s 后重试")
-                    await asyncio.sleep(backoff)
+                    await sleep_or_cancel(backoff, self.cancel_event)
 
             raise RuntimeError(f"多次重试后仍无法抓取正文页 {url}: {last_err}")
         finally:
             self._page_pool.put_nowait(page)
 
-    async def get_cookies_header(self) -> tuple[str, str]:
-        """Return (cookie_header, user_agent) from the active browser context for httpx image requests."""
+    async def get_cookies_header(self, target_url: str | None = None) -> tuple[str, str]:
+        """Without an explicit destination only return the user agent."""
         await self.start()
         assert self._context is not None and self._page_pool is not None
         page = await self._page_pool.get()
         try:
-            cookies = await self._context.cookies()
+            cookies = await self._context.cookies([target_url]) if target_url else []
             cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
             ua = await page.evaluate("() => navigator.userAgent")
             return cookie_str, str(ua)
         finally:
             self._page_pool.put_nowait(page)
 
-    async def export_domain_cookies(self, domain_keyword: str) -> tuple[list[dict], str]:
-        """Export cookies matching `domain_keyword` (including session cookies) + User-Agent without launching browser."""
+    async def export_domain_cookies(self, origin: str) -> tuple[list[dict], str]:
+        """Persist cookies belonging to the configured site, including non-root paths."""
         if self._context is None:
             return [], ""
-        kw = (domain_keyword or "").strip().lower()
-        cookies = await self._context.cookies()
-        matched = [
-            c
-            for c in cookies
-            if not kw or kw in str(c.get("domain") or "").lower()
-        ]
+        host = urlparse(origin).hostname
+        if not host:
+            return [], ""
+        matched = []
+        for cookie in await self._context.cookies():
+            domain = str(cookie.get("domain") or "").lower()
+            if domain == host or (domain.startswith(".") and (host == domain[1:] or host.endswith(domain))):
+                matched.append(cookie)
         ua = ""
         try:
             pages = [p for p in self._context.pages if not p.is_closed()]
@@ -589,6 +604,9 @@ class BrowserSession:
             headers=headers,
             timeout=max(30000, int(self.config.image_timeout_sec * 1000)),
         )
-        if not resp.ok:
-            raise RuntimeError(f"Playwright request HTTP {resp.status}")
-        return await resp.body()
+        try:
+            if not resp.ok:
+                raise RuntimeError(f"Playwright request HTTP {resp.status}")
+            return await resp.body()
+        finally:
+            await resp.dispose()

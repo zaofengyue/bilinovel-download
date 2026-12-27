@@ -80,6 +80,7 @@ class CleanedPage:
     paragraphs_html: str
     image_urls: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    empty: bool = False
 
 
 def normalize_image_url(raw_src: str, site_origin: str = DEFAULT_SITE_ORIGIN) -> str:
@@ -339,4 +340,7 @@ def clean_chapter_page_html(
     if not plain_text and not image_urls:
         warnings.append("该页清洗后正文与图片均为空，请检查原网页是否加载异常")
 
-    return CleanedPage(paragraphs_html=inner_html, image_urls=image_urls, warnings=warnings)
+    return CleanedPage(
+        paragraphs_html=inner_html, image_urls=image_urls, warnings=warnings,
+        empty=not plain_text and not image_urls,
+    )

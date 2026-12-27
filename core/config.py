@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -147,7 +148,11 @@ class AppConfig:
             return cfg
         try:
             raw: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
+            if not isinstance(raw, dict):
+                raise ValueError("配置文件应为 JSON 对象")
+        except (ValueError, UnicodeError):
+            backup = cfg_path.with_name(f"{cfg_path.name}.{time.time_ns()}.bak")
+            cfg_path.rename(backup)
             cfg = cls()
             cfg.save(cfg_path)
             return cfg
@@ -190,8 +195,11 @@ def parse_volume_spec(spec: str, max_volume: int | None = None) -> list[int]:
             start, end = int(pieces[0].strip()), int(pieces[1].strip())
             if start <= 0 or end < start:
                 raise ValueError(f"卷号范围必须递增且大于 0: {part}")
-            for v in range(start, end + 1):
-                result.add(v)
+            if max_volume is not None and end > max_volume:
+                raise ValueError(f"卷号超出本书总卷数 ({max_volume}): {end}")
+            if end - start >= 10000:
+                raise ValueError("单次卷号范围不能超过 10000 卷")
+            result.update(range(start, end + 1))
         else:
             if not part.isdigit():
                 raise ValueError(f"无效的卷号: {part}")
@@ -212,4 +220,16 @@ def sanitize_filename(name: str) -> str:
     """Replace Windows-illegal filename characters safely."""
     illegal = r'<>:"/\|?*'
     cleaned = "".join("_" if ch in illegal or ord(ch) < 32 else ch for ch in name).strip(" .")
+    if re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", cleaned.split(".")[0].rstrip()):
+        cleaned = "_" + cleaned
     return cleaned or "untitled"
+
+
+def export_path(out_dir: Path, title: str, volume: str, book_key: str, index: int, extension: str) -> Path:
+    """Preserve existing book folders and disambiguate files across sources and volumes."""
+    if not is_valid_book_key(book_key):
+        raise ValueError("无效的书号")
+    folder = out_dir / sanitize_filename(title[:80])
+    folder.mkdir(parents=True, exist_ok=True)
+    filename = f"[{book_key}-{index:03d}] {sanitize_filename((title + '-' + volume)[:110])}"
+    return folder / f"{filename}.{extension}"

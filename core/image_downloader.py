@@ -16,7 +16,7 @@ try:
 except ImportError:
     pass
 
-from .browser import BrowserSession
+from .browser import BrowserSession, sleep_or_cancel
 from .config import AppConfig
 from .storage import ImageRecord, StateStore, atomic_write_bytes
 from .text_cleaner import IMG_CDN_FALLBACK_HOST
@@ -114,7 +114,7 @@ class ImageDownloader:
         todo: list[ImageRecord] = []
         done_count = 0
         for rec in records:
-            if rec.status == "done" and rec.local_path and Path(rec.local_path).exists():
+            if await asyncio.to_thread(rec.usable):
                 done_count += 1
             else:
                 todo.append(rec)
@@ -126,20 +126,17 @@ class ImageDownloader:
 
         ref_base = (referer_origin or self.config.normalized_origin()).rstrip("/")
         if lazy_browser and self.browser._context is None:
-            cookie_str = ""
             ua = (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             )
         else:
-            cookie_str, ua = await self.browser.get_cookies_header()
+            _, ua = await self.browser.get_cookies_header()
         headers = {
             "User-Agent": ua,
             "Referer": ref_base + "/",
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         }
-        if cookie_str:
-            headers["Cookie"] = cookie_str
 
         img_dir = self.store.images_dir(book_id, volume_index)
         progress_lock = asyncio.Lock()
@@ -219,6 +216,7 @@ class ImageDownloader:
                                 wait_rate_limit=_wait_rate_limit,
                                 on_429=_trigger_429_cooldown,
                                 referer_origin=ref_base,
+                                cancel_event=cancel_event,
                             )
                             dest = img_dir / f"{rec.image_key}{ext}"
                             atomic_write_bytes(dest, final_bytes)
@@ -227,6 +225,10 @@ class ImageDownloader:
                                 done_count += 1
                                 if on_progress:
                                     on_progress(done_count, total)
+                        except asyncio.CancelledError:
+                            if cancel_event and cancel_event.is_set():
+                                return
+                            raise
                         except PermanentImageNotFoundError as e:
                             self.store.mark_image_failed(book_id, volume_index, rec.image_key, str(e))
                             self._log("warning", f"插图 [{rec.image_key}] 源站 404/410 永久失效，已跳过重试: {rec.url}")
@@ -290,6 +292,7 @@ class ImageDownloader:
         wait_rate_limit: Callable[[], object] | None = None,
         on_429: Callable[[str | None, int], float] | None = None,
         referer_origin: str | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> tuple[bytes, str, str, int, int]:
         """Fetch AND strictly validate image inside the retry loop with shared 429 cooldown handling."""
         candidate_urls = self._candidate_urls(url)
@@ -303,15 +306,17 @@ class ImageDownloader:
                 try:
                     if wait_rate_limit:
                         await wait_rate_limit()
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError
                     raw = await self.browser.fetch_binary_via_browser(target_url, referer_origin=referer_origin)
-                    return validate_and_normalize_image(raw)
+                    return await asyncio.to_thread(validate_and_normalize_image, raw)
                 except Exception as e:
                     browser_err = e
                     err_str = str(e)
                     if "HTTP 404" in err_str or "HTTP 410" in err_str:
                         browser_not_found_urls += 1
                         continue
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                    await sleep_or_cancel(random.uniform(1.0, 2.0), cancel_event)
             if browser_not_found_urls == len(candidate_urls):
                 raise PermanentImageNotFoundError(f"源站图片不存在 ({browser_err})")
             raise RuntimeError(f"浏览器网络栈拉取失败: {browser_err}")
@@ -319,8 +324,6 @@ class ImageDownloader:
         if prefer_browser_first:
             try:
                 return await _try_browser()
-            except PermanentImageNotFoundError:
-                raise
             except Exception:
                 pass
 
@@ -329,6 +332,8 @@ class ImageDownloader:
                 try:
                     if wait_rate_limit:
                         await wait_rate_limit()
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError
                     resp = await client.get(target_url)
                     if resp.status_code == 429:
                         delay = on_429(resp.headers.get("Retry-After"), attempt) if on_429 else (6.0 + attempt * 3.0)
@@ -337,7 +342,7 @@ class ImageDownloader:
                         if wait_rate_limit:
                             await wait_rate_limit()
                         else:
-                            await asyncio.sleep(delay)
+                            await sleep_or_cancel(delay, cancel_event)
                         continue
                     if resp.status_code in (404, 410):
                         httpx_not_found_urls += 1
@@ -347,11 +352,11 @@ class ImageDownloader:
                         # Permanent not-found: do not waste retries on this URL
                         break
                     resp.raise_for_status()
-                    return validate_and_normalize_image(resp.content)
+                    return await asyncio.to_thread(validate_and_normalize_image, resp.content)
                 except Exception as e:
                     httpx_err = e
                     backoff = min(12.0, (1.8 ** (attempt - 1)) + random.uniform(0.5, 1.2))
-                    await asyncio.sleep(backoff)
+                    await sleep_or_cancel(backoff, cancel_event)
 
         # Fallback: fetch via Playwright's APIRequestContext (shares cookies, no CORS block)
         try:
@@ -360,6 +365,6 @@ class ImageDownloader:
         except PermanentImageNotFoundError:
             if httpx_not_found_urls == len(candidate_urls):
                 raise PermanentImageNotFoundError(f"源站图片不存在 (HTTP 404/410): {url}")
-            raise
+            raise RuntimeError(f"请求结果不一致，保留重试: {httpx_err}") from httpx_err
         except Exception as fallback_err:
             raise RuntimeError(f"httpx 失败 ({httpx_err}) 且浏览器回退失败 ({fallback_err})")

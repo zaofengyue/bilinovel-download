@@ -68,9 +68,17 @@ async def cmd_download(book_id: str, volume_spec: str, config: AppConfig) -> int
             console.print("[red]未指定有效卷号。[/red]")
             return 1
 
+        shelf = BookshelfStore(BASE_DIR)
+        shelf.sync_catalog(cat)
         all_ok = True
         for vol_idx in volumes:
-            report = await scraper.download_volume(book_id, vol_idx, catalog=cat)
+            try:
+                report = await scraper.download_volume(book_id, vol_idx, catalog=cat)
+            except Exception as exc:
+                store.mark_incomplete(book_id, vol_idx)
+                all_ok = False
+                console.print(f"[red]第 {vol_idx} 卷失败: {exc}[/red]")
+                continue
             console.print(
                 f"\n[bold]第 {vol_idx} 卷《{report.volume_name}》结果:[/bold] "
                 f"章节 {report.done_chapters}/{report.total_chapters} | "
@@ -80,8 +88,11 @@ async def cmd_download(book_id: str, volume_spec: str, config: AppConfig) -> int
                 console.print(f"[yellow]告警 ({len(report.warnings)} 条):[/yellow]")
                 for w in report.warnings[:10]:
                     console.print(f"  - {w}")
+            if report.exported:
+                shelf.mark_volume_downloaded(book_id, vol_idx)
+            if report.txt_result is not None:
+                console.print(f"[bold green]已导出 TXT:[/bold green] {report.txt_result.txt_path}")
             if report.epub_result is not None:
-                BookshelfStore(BASE_DIR).mark_volume_downloaded(book_id, vol_idx)
                 if report.only_dead_images_failed:
                     console.print(
                         f"[bold green]已跳过 {len(report.failed_images)} 张 404 死图并生成自检通过:[/bold green] "
@@ -89,7 +100,7 @@ async def cmd_download(book_id: str, volume_spec: str, config: AppConfig) -> int
                     )
                 else:
                     console.print(f"[bold green]已生成并通过自检:[/bold green] {report.epub_result.epub_path}")
-            else:
+            elif not report.exported:
                 all_ok = False
                 if report.failed_chapters:
                     console.print("[red]失败章节:[/red]")

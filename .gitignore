@@ -18,8 +18,10 @@ dist/
 /out/
 /cache/
 /browser_profile/
+/browser_profile_wenku8/
 /covers/
 /config.json
+/config.json.*.bak
 /bookshelf.json
 /wenku8_cookies.json
 *cookies*.json

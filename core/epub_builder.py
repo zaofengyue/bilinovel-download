@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import os
+import posixpath
 import re
 import time
 import uuid
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup, NavigableString
 
-from .config import sanitize_filename
+from .config import export_path
 from .storage import ChapterRecord, ImageRecord, StateStore
 from .text_cleaner import HTML_PARSER, strip_illegal_xml_chars
 
@@ -290,11 +291,22 @@ def verify_epub(epub_path: Path) -> None:
             if full_member not in names:
                 raise ValueError(f"manifest 引用了不存在的文件: {full_member}")
 
+        items = {item.get("id"): item.get("media-type") for item in manifest}
+        spine = opf_root.find("{http://www.idpf.org/2007/opf}spine")
+        if spine is None or not len(spine) or any(
+            items.get(ref.get("idref")) != "application/xhtml+xml" for ref in spine
+        ):
+            raise ValueError("EPUB 阅读顺序为空或引用了无效章节")
+
         # Strict XML well-formedness check for every .xhtml and .ncx file in the EPUB
         for member in names:
             if member.endswith((".xhtml", ".ncx")):
                 try:
-                    ET.fromstring(zf.read(member))
+                    root = ET.fromstring(zf.read(member))
+                    for img in root.iter("{http://www.w3.org/1999/xhtml}img"):
+                        src = img.get("src", "")
+                        if posixpath.normpath(posixpath.join(posixpath.dirname(member), src)) not in names:
+                            raise ValueError(f"EPUB 插图引用无效: {member} -> {src}")
                 except ET.ParseError as e:
                     raise ValueError(f"EPUB 文件 XML 格式不合法 ({member}): {e}") from e
 
@@ -343,6 +355,8 @@ def build_volume_epub(
     out_dir: Path,
     allow_incomplete: bool = False,
     text_convert: str = "none",
+    *,
+    skipped_image_keys: set[str] | None = None,
 ) -> EpubBuildResult:
     """Build a standards-compliant EPUB from verified cached chapters & images, then run verify_epub."""
     book = store.get_book(book_id)
@@ -361,18 +375,25 @@ def build_volume_epub(
     chapters: list[ChapterRecord] = store.get_chapters(book_id, volume_index)
     images: list[ImageRecord] = store.get_images(book_id, volume_index)
 
+    color_title = (vol.get("color_chapter_title") or "").strip()
+    if not chapters:
+        raise ValueError("本卷没有章节，无法打包 EPUB")
+    valid_chapters = [c for c in chapters if c.usable(color_title)]
+    valid_images = [i for i in images if i.usable()]
+    skipped = skipped_image_keys or set()
     if not allow_incomplete:
-        incomplete_chaps = [c for c in chapters if c.status != "done" or not c.content_path or not Path(c.content_path).exists()]
-        incomplete_imgs = [i for i in images if i.status != "done" or not i.local_path or not Path(i.local_path).exists()]
-        if incomplete_chaps or incomplete_imgs:
+        missing = len(chapters) - len(valid_chapters)
+        missing_images = len({i.image_key for i in images} - {i.image_key for i in valid_images} - skipped)
+        if missing or missing_images:
             raise ValueError(
-                f"本卷尚有未完成项（章节: {len(incomplete_chaps)}，图片: {len(incomplete_imgs)}），拒绝打包残缺 EPUB"
+                f"本卷尚有未完成项（章节: {missing}，图片: {missing_images}），拒绝打包残缺 EPUB"
             )
+    chapters = valid_chapters
 
     # Map image_key -> (archive_filename, local_path, mime_type, width, height)
     img_map: dict[str, tuple[str, Path, str, int, int]] = {}
-    for rec in images:
-        if rec.status == "done" and rec.local_path and Path(rec.local_path).exists():
+    for rec in valid_images:
+        if rec.local_path:
             lp = Path(rec.local_path)
             img_map[rec.image_key] = (
                 lp.name,
@@ -385,15 +406,15 @@ def build_volume_epub(
     def _resolve_placeholders(raw_html: str) -> str:
         return resolve_image_placeholders(raw_html, img_map)
 
-    color_title = (vol.get("color_chapter_title") or "").strip()
     body_chapters: list[tuple[str, str]] = []  # (title, resolved_body_html)
     color_chapter_html: str | None = None
     body_used_img_keys: set[str] = set()
 
     for ch in chapters:
-        if ch.status != "done" or not ch.content_path or not Path(ch.content_path).exists():
-            continue
+        assert ch.content_path
         raw_html = Path(ch.content_path).read_text(encoding="utf-8")
+        if not allow_incomplete and set(IMG_PLACEHOLDER_RE.findall(raw_html)) - img_map.keys() - skipped:
+            raise ValueError(f"章节《{ch.title}》存在缺失的插图记录")
         if color_title and ch.title == color_title:
             color_chapter_html = raw_html
         else:
@@ -414,6 +435,9 @@ def build_volume_epub(
         color_soup = BeautifulSoup(color_chapter_html, HTML_PARSER)
         if not color_soup.find("img") and not color_soup.get_text(strip=True):
             color_chapter_html = None
+
+    if not body_chapters and not color_chapter_html:
+        raise ValueError("本卷没有可阅读的章节，无法打包 EPUB")
 
     manifest_items: list[tuple[str, str, str]] = [
         ("ncx", "toc.ncx", "application/x-dtbncx+xml"),
@@ -492,11 +516,8 @@ def build_volume_epub(
         has_cover_page=has_cover_page,
     )
 
-    book_dir = out_dir / sanitize_filename(conv_book_title)
-    book_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = sanitize_filename(full_title) + ".epub"
-    final_path = book_dir / safe_name
-    tmp_path = book_dir / f".{safe_name}.tmp.{os.getpid()}.{time.time_ns()}"
+    final_path = export_path(out_dir, conv_book_title, conv_vol_name, book_id, volume_index, "epub")
+    tmp_path = final_path.with_name(f".{final_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
 
     try:
         with zipfile.ZipFile(tmp_path, "w") as zf:

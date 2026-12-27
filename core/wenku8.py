@@ -6,7 +6,7 @@ import json
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import urljoin, urlparse
@@ -14,10 +14,9 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from .config import AppConfig, BASE_DIR, SOURCE_WENKU8, make_book_key, split_book_key
-from .epub_builder import build_volume_epub
+from .volume import _is_permanent_image_not_found_error, finish_volume, prepare_chapters
 from .storage import ChapterRecord, StateStore, atomic_write_text
 from .text_cleaner import HTML_PARSER, normalize_image_url, strip_illegal_xml_chars
-from .txt_exporter import build_volume_txt
 
 WENKU8_COOKIES_PATH = BASE_DIR / "wenku8_cookies.json"
 
@@ -112,7 +111,10 @@ def load_wenku8_cookies(path: Path | None = None) -> tuple[list[dict], str]:
 
 def format_cookies_header(cookies: list[dict], target_url: str = "") -> str:
     now = time.time()
-    target_host = (urlparse(target_url).hostname or "").lower() if target_url else ""
+    target = urlparse(target_url)
+    target_host = target.hostname or ""
+    if not target_host or target.scheme not in ("https", "http"):
+        return ""
     selected: dict[str, tuple[int, str]] = {}
     for c in cookies:
         name = str(c.get("name") or "").strip()
@@ -125,10 +127,16 @@ def format_cookies_header(cookies: list[dict], target_url: str = "") -> str:
         dom = str(c.get("domain") or "").strip().lower()
         dom_clean = dom.lstrip(".")
         specificity = 0
+        path = c.get("path") or "/"
+        request_path = target.path or "/"
+        if not dom_clean or (c.get("secure") and target.scheme != "https"):
+            continue
+        if request_path != path and not request_path.startswith(path.rstrip("/") + "/"):
+            continue
         if target_host and dom_clean:
             if target_host == dom_clean:
                 specificity = len(dom_clean) + 100
-            elif target_host.endswith("." + dom_clean):
+            elif dom.startswith(".") and target_host.endswith("." + dom_clean):
                 specificity = len(dom_clean)
             else:
                 continue
@@ -470,7 +478,7 @@ class Wenku8Scraper:
         self._on_log = on_log
         self._on_progress = on_progress
         self.browser = BrowserSession(
-            config=config,
+            config=replace(config, user_data_dir=config.user_data_dir + "_wenku8"),
             on_log=on_log,
             on_pause_for_human=on_pause_for_human,
         )
@@ -533,7 +541,7 @@ class Wenku8Scraper:
 
     async def persist_cookies_from_browser(self, preserve_existing_auth: bool = True) -> int:
         """Persist current Wenku8 cookies (including session cookies) safely without wiping saved auth or UA."""
-        cookies, ua = await self.browser.export_domain_cookies("wenku8")
+        cookies, ua = await self.browser.export_domain_cookies(self.origin)
         if not cookies:
             return 0
         save_wenku8_cookies(cookies, ua, preserve_existing_auth=preserve_existing_auth)
@@ -580,7 +588,7 @@ class Wenku8Scraper:
                     headers["Cookie"] = c_str
             if self._browser_started:
                 try:
-                    cookie_str, ua = await self.browser.get_cookies_header()
+                    cookie_str, ua = await self.browser.get_cookies_header(url)
                     if cookie_str:
                         headers["Cookie"] = cookie_str
                     if ua:
@@ -657,6 +665,8 @@ class Wenku8Scraper:
                 copyright_removed = True
             else:
                 volumes = parse_wenku8_catalog(cata_html, cata_url, meta["title"])
+                if not volumes:
+                    raise ValueError("未解析到任何分卷，请刷新目录")
         else:
             self._log("warning", f"[文库] 《{meta['title']}》已标记为因版权问题下架")
 
@@ -712,7 +722,7 @@ class Wenku8Scraper:
                     raw = None
             if not raw:
                 return
-            final_bytes, ext, mime, w, h = validate_and_normalize_image(raw)
+            final_bytes, ext, mime, w, h = await asyncio.to_thread(validate_and_normalize_image, raw)
             actual_key = self.store.register_image(book_key, volume_index, cover_url, preferred_key="cover_fallback")
             img_dir = self.store.volume_dir(book_key, volume_index) / "images"
             img_dir.mkdir(parents=True, exist_ok=True)
@@ -732,8 +742,6 @@ class Wenku8Scraper:
         cancel_event: asyncio.Event | None = None,
         pause_event: asyncio.Event | None = None,
     ):
-        from .scraper import VolumeDownloadReport
-
         book_key = make_book_key(SOURCE_WENKU8, book_id)
         if catalog is None:
             catalog = await self.fetch_catalog(book_key)
@@ -773,18 +781,10 @@ class Wenku8Scraper:
             status="downloading",
         )
 
-        # If previously downloaded in TXT-only mode, reset chapters when upgrading to EPUB so images are fetched
-        if want_epub and self.store.is_volume_txt_only(book_key, volume_index):
-            self._log("info", "[文库] 检测到本卷上次为仅 TXT 模式（未抓取插图），正在重置章节缓存以补全插图与封面...")
-            self.store.reset_volume_chapters(book_key, volume_index)
-        elif skip_images:
-            self.store.set_volume_txt_only(book_key, volume_index, True)
-
-        for idx, (t, u) in enumerate(zip(chap_titles, chap_urls)):
-            self.store.ensure_chapter(book_key, volume_index, idx, t, u)
-
+        records = await asyncio.to_thread(
+            prepare_chapters, self.store, book_key, volume_index, vol.chapters, color_chapter_title, skip_images,
+        )
         chapters_dir = self.store.chapters_dir(book_key, volume_index)
-        records = self.store.get_chapters(book_key, volume_index)
         total_chaps = len(records)
         all_warnings: list[str] = []
         completed_chaps = 0
@@ -802,7 +802,7 @@ class Wenku8Scraper:
             if cancel_event and cancel_event.is_set():
                 return
 
-            if rec.status == "done" and rec.content_path and Path(rec.content_path).exists():
+            if rec.status == "done":
                 self._log("info", f"[跳过已缓存] ({idx + 1}/{total_chaps}) {rec.title}")
                 async with progress_lock:
                     completed_chaps += 1
@@ -924,8 +924,6 @@ class Wenku8Scraper:
 
             # Fallback to book homepage cover if primary cover '000' failed (e.g. 404) or absent
             if catalog.cover_url and not (cancel_event and cancel_event.is_set()):
-                from .scraper import _is_permanent_image_not_found_error
-
                 cur_imgs = self.store.get_images(book_key, volume_index)
                 has_done_cover = any(
                     i.image_key in ("000", "cover_fallback")
@@ -941,89 +939,7 @@ class Wenku8Scraper:
                 if not has_done_cover and not already_dead_same_url:
                     await self._try_fetch_fallback_cover(book_key, volume_index, catalog.cover_url)
 
-        # Build report & outputs
-        chapters = self.store.get_chapters(book_key, volume_index)
-        images = self.store.get_images(book_key, volume_index)
-        done_chaps = sum(1 for c in chapters if c.status == "done")
-        failed_chaps = [
-            {"index": str(c.chapter_index + 1), "title": c.title, "error": c.error or "未完成"}
-            for c in chapters
-            if c.status != "done"
-        ]
-        done_imgs = sum(1 for i in images if i.status == "done")
-        failed_imgs = (
-            []
-            if skip_images
-            else [{"key": i.image_key, "url": i.url, "error": i.error or "未完成"} for i in images if i.status != "done"]
+        return await finish_volume(
+            self.store, self.config, book_key, catalog.title, volume_index, vol.volume_name,
+            all_warnings, export_fmt, cancel_event, self._log, self._emit_progress,
         )
-
-        report = VolumeDownloadReport(
-            book_id=book_key,
-            book_title=catalog.title,
-            volume_index=volume_index,
-            volume_name=vol.volume_name,
-            total_chapters=len(chapters),
-            done_chapters=done_chaps,
-            failed_chapters=failed_chaps,
-            total_images=0 if skip_images else len(images),
-            done_images=0 if skip_images else done_imgs,
-            failed_images=failed_imgs,
-            warnings=all_warnings,
-            skip_images=skip_images,
-        )
-
-        can_auto_pack = report.is_complete or (not skip_images and report.only_dead_images_failed)
-        if can_auto_pack and not (cancel_event and cancel_event.is_set()):
-            epub_path_str: str | None = None
-            if want_epub:
-                if report.only_dead_images_failed:
-                    dead_cnt = len(report.failed_images)
-                    self._log("warning", f"[文库] 仅 {dead_cnt} 张插图为 404/410 死链，自动跳过并构建 EPUB...")
-                    report.warnings.append(f"已自动跳过 {dead_cnt} 张源站 404/410 失效插图")
-                else:
-                    self._log("info", "[文库] 开始构建并自检 EPUB...")
-                epub_res = build_volume_epub(
-                    self.store,
-                    book_key,
-                    volume_index,
-                    Path(self.config.out_dir),
-                    allow_incomplete=report.only_dead_images_failed,
-                    text_convert=self.config.text_convert,
-                )
-                report.epub_result = epub_res
-                epub_path_str = str(epub_res.epub_path)
-                self._log("info", f"[文库] EPUB 生成并通过自检: {epub_res.epub_path}")
-
-            if want_txt:
-                self._log("info", "[文库] 开始导出 UTF-8 TXT...")
-                txt_res = build_volume_txt(
-                    self.store,
-                    book_key,
-                    volume_index,
-                    Path(self.config.out_dir),
-                    allow_incomplete=False,
-                    text_convert=self.config.text_convert,
-                )
-                report.txt_result = txt_res
-                self._log("info", f"[文库] TXT 导出完成: {txt_res.txt_path} ({txt_res.chapter_count} 章, {txt_res.char_count} 字)")
-
-            self.store.upsert_volume(
-                book_id=book_key,
-                volume_index=volume_index,
-                volume_name=vol.volume_name,
-                status="done",
-                epub_path=epub_path_str,
-            )
-        else:
-            self.store.upsert_volume(
-                book_id=book_key,
-                volume_index=volume_index,
-                volume_name=vol.volume_name,
-                status="incomplete",
-            )
-            self._log(
-                "warning",
-                f"[文库] 本卷未全部成功（失败章节: {len(report.failed_chapters)}, 失败图片: {len(report.failed_images)}），暂不打包。",
-            )
-
-        return report
